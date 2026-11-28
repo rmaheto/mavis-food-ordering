@@ -1,0 +1,17 @@
+{
+  "name": "mavis-food-ordering",
+  "version": "0.1.0",
+  "private": true,
+  "description": "Ordering and order-management site: data model and persistence foundation",
+  "type": "module",
+  "engines": {
+    "node": ">=20"
+  },
+  "scripts": {
+    "migrate": "node src/db/migrate.js",
+    "test": "node --test test/"
+  },
+  "dependencies": {
+    "better-sqlite3": "^11.10.0"
+  }
+}
