@@ -2,9 +2,36 @@
 
 A lightweight, mobile-friendly ordering and order-management website for a small food business in London.
 
-This repository currently contains the **deployment foundation**: Terraform under `infra/terraform/` that provisions the environment on which the application runs. The application itself, and its container image, are not part of this change.
+This repository currently contains the **deployment foundation**: Terraform under `infra/terraform/` that provisions the environment on which the application runs. It also contains the initial **core data model** as a plain PostgreSQL SQL migration with standalone database tests (see below). The application itself, and its container image, are not part of this change.
 
 > **Proposal status.** The approved architecture (A17) requires a single HTTPS application, a managed relational database with automated backups, a separate image store with caching, and configuration/secrets supplied through the environment. It does not choose a provider or region. AWS, `eu-west-2` (London), App Runner, RDS for PostgreSQL, S3, CloudFront and Terraform are **proposals** that need review (including data residency, cost, backup retention and availability expectations) before anything is deployed.
+
+## Core data model (database schema)
+
+The schema targets PostgreSQL, the engine configured for the database in `infra/terraform/`. It is a schema artifact only: it does not include application runtime code, a migration runner, or any deployment. The migration is not applied to any database by this repository; applying it to a live or managed database is separate work.
+
+| File | Purpose |
+| --- | --- |
+| `db/migrations/001_core_data_model.sql` | Numbered, plain SQL migration creating `categories`, `menu_items`, `orders`, `order_lines`, `settings` and `admin_users`. |
+| `db/tests/core_data_model_test.sql` | Standalone SQL test script checking constraints, uniqueness, delete protection and order-line snapshots. |
+
+Design notes:
+
+- **Money is stored as integer pence** (`price_pence`, `unit_price_pence`, `total_pence`). All future application code and integrations must use the same convention. No payment fields, delivery pricing or customer accounts are modelled.
+- **Orders** have a unique `order_number` (uniqueness only; the generation strategy belongs to the application), a `status` limited to `Pending Acceptance` (the default), `Confirmed`, `Preparing`, `Ready`, `Completed` and `Declined`, customer name, phone, optional email, `fulfilment_method` (`collection` or `delivery`), instructions, total and timestamps. Delivery orders require address line, town/city and postcode; collection orders must leave all three empty.
+- **Order lines** store a snapshot of the item name, unit price and quantity at submission. They reference `menu_items` with `ON DELETE RESTRICT`, so a menu item used by any order cannot be hard-deleted; availability is a separate flag (`is_available`). Editing a menu item or making it unavailable never changes existing order lines.
+- **Categories** are flat (name and sort order). A menu item may have no category (`category_id` is nullable); whether every item must have one is left to the application. Deleting a category leaves its items uncategorised.
+- **Settings** is a singleton row holding the `ordering_enabled` flag. **Admin users** hold a unique (case-insensitive) email, a password hash and an `is_active` flag; hashing and sign-in are application behavior.
+- Customer contact details are stored for fulfilment; retention and privacy requirements (e.g. UK GDPR) need to be confirmed separately.
+
+To verify against a scratch PostgreSQL database (the test script runs in a transaction and rolls back its changes):
+
+```sh
+psql -v ON_ERROR_STOP=1 -f db/migrations/001_core_data_model.sql "$DATABASE_URL"
+psql -v ON_ERROR_STOP=1 -f db/tests/core_data_model_test.sql "$DATABASE_URL"
+```
+
+The test script prints a notice on success and raises an error on the first failed check.
 
 ## Architecture
 
