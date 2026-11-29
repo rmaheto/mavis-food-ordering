@@ -364,6 +364,9 @@ resource "aws_apprunner_service" "app" {
       image_configuration {
         port = tostring(var.app_port)
 
+        # DB_SECRET_ARN is a plain value: the application reads the RDS-managed
+        # secret from Secrets Manager at runtime and parses its JSON
+        # (username, password).
         runtime_environment_variables = merge(var.app_environment, {
           DB_HOST        = aws_db_instance.main.address
           DB_PORT        = tostring(aws_db_instance.main.port)
@@ -374,10 +377,9 @@ resource "aws_apprunner_service" "app" {
           APP_REGION     = var.aws_region
         })
 
-        runtime_environment_secrets = merge(var.app_secret_arns, {
-          DB_USERNAME = "${local.db_secret_arn}:username::"
-          DB_PASSWORD = "${local.db_secret_arn}:password::"
-        })
+        # App Runner supports only a full secret ARN (or a Parameter Store
+        # parameter) here, so JSON-key selectors are not used.
+        runtime_environment_secrets = var.app_secret_arns
       }
     }
   }
