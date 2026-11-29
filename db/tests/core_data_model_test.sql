@@ -1,9 +1,11 @@
 -- core_data_model_test.sql
--- Standalone tests for db/migrations/001_core_data_model.sql.
--- Run after the migration, against a scratch database:
+-- Standalone tests for db/migrations/001_core_data_model.sql and
+-- db/migrations/002_protect_settings_singleton.sql.
+-- Run after both migrations (in order), against a scratch database:
 --   psql -v ON_ERROR_STOP=1 -f db/tests/core_data_model_test.sql "$DATABASE_URL"
 -- Everything runs in one transaction that is rolled back. The first failed
--- check raises an exception.
+-- check raises an exception. The role must own the settings table, because the
+-- absent-row test temporarily disables a trigger.
 
 BEGIN;
 
@@ -261,6 +263,97 @@ BEGIN
     END;
 
     RAISE NOTICE 'core_data_model_test: all checks passed';
+END
+$test$;
+
+-- Settings singleton protection and fail-closed ordering flag
+-- (db/migrations/002_protect_settings_singleton.sql).
+DO $test$
+DECLARE
+    v_count    integer;
+    v_original boolean;
+BEGIN
+    SELECT ordering_enabled INTO v_original FROM settings;
+    IF NOT FOUND THEN
+        RAISE EXCEPTION 'seeded settings row is missing';
+    END IF;
+
+    -- DELETE is refused and the row survives.
+    BEGIN
+        DELETE FROM settings;
+        RAISE EXCEPTION 'DELETE on settings was accepted';
+    EXCEPTION WHEN restrict_violation THEN NULL;
+    END;
+
+    BEGIN
+        DELETE FROM settings WHERE id;
+        RAISE EXCEPTION 'DELETE with predicate on settings was accepted';
+    EXCEPTION WHEN restrict_violation THEN NULL;
+    END;
+
+    -- TRUNCATE is refused and the row survives.
+    BEGIN
+        TRUNCATE TABLE settings;
+        RAISE EXCEPTION 'TRUNCATE on settings was accepted';
+    EXCEPTION WHEN restrict_violation THEN NULL;
+    END;
+
+    SELECT count(*) INTO v_count FROM settings;
+    IF v_count <> 1 THEN
+        RAISE EXCEPTION 'settings row count changed after refused removal: %', v_count;
+    END IF;
+
+    -- A legitimate UPDATE of ordering_enabled still succeeds, and the
+    -- fail-closed view reflects it.
+    UPDATE settings SET ordering_enabled = true, updated_at = now();
+    IF (SELECT ordering_enabled FROM settings) IS DISTINCT FROM true THEN
+        RAISE EXCEPTION 'ordering_enabled could not be switched on';
+    END IF;
+    IF (SELECT ordering_enabled FROM ordering_status) IS DISTINCT FROM true THEN
+        RAISE EXCEPTION 'ordering_status did not report enabled for enabled settings';
+    END IF;
+
+    UPDATE settings SET ordering_enabled = false, updated_at = now();
+    IF (SELECT ordering_enabled FROM settings) IS DISTINCT FROM false THEN
+        RAISE EXCEPTION 'ordering_enabled could not be switched off by UPDATE';
+    END IF;
+    IF (SELECT ordering_enabled FROM ordering_status) IS DISTINCT FROM false THEN
+        RAISE EXCEPTION 'ordering_status did not report disabled for disabled settings';
+    END IF;
+
+    -- Absent row: temporarily disable the delete guard, remove the row, and
+    -- check that the interface fails closed.
+    ALTER TABLE settings DISABLE TRIGGER settings_refuse_delete;
+    DELETE FROM settings;
+
+    SELECT count(*) INTO v_count FROM settings;
+    IF v_count <> 0 THEN
+        RAISE EXCEPTION 'settings row was not removed for the absent-row test';
+    END IF;
+
+    SELECT count(*) INTO v_count FROM ordering_status;
+    IF v_count <> 1 THEN
+        RAISE EXCEPTION 'ordering_status must return exactly one row, found %', v_count;
+    END IF;
+    IF (SELECT ordering_enabled FROM ordering_status) IS DISTINCT FROM false THEN
+        RAISE EXCEPTION 'ordering_status did not fail closed when settings row is absent';
+    END IF;
+
+    -- Restore the row and the guard.
+    INSERT INTO settings (id, ordering_enabled) VALUES (true, v_original);
+    ALTER TABLE settings ENABLE TRIGGER settings_refuse_delete;
+
+    IF (SELECT ordering_enabled FROM ordering_status) IS DISTINCT FROM v_original THEN
+        RAISE EXCEPTION 'ordering_status does not match the restored settings row';
+    END IF;
+
+    BEGIN
+        DELETE FROM settings;
+        RAISE EXCEPTION 'DELETE on settings was accepted after guard was restored';
+    EXCEPTION WHEN restrict_violation THEN NULL;
+    END;
+
+    RAISE NOTICE 'core_data_model_test: settings protection checks passed';
 END
 $test$;
 

@@ -2,18 +2,21 @@
 
 A lightweight, mobile-friendly ordering and order-management website for a small food business in London.
 
-This repository currently contains the **deployment foundation**: Terraform under `infra/terraform/` that provisions the environment on which the application runs. It also contains the initial **core data model** as a plain PostgreSQL SQL migration with standalone database tests (see below). The application itself, and its container image, are not part of this change.
+This repository currently contains the **deployment foundation**: Terraform under `infra/terraform/` that provisions the environment on which the application runs. It also contains the initial **core data model** as plain PostgreSQL SQL migrations with standalone database tests (see below). The application itself, and its container image, are not part of this change.
 
 > **Proposal status.** The approved architecture (A17) requires a single HTTPS application, a managed relational database with automated backups, a separate image store with caching, and configuration/secrets supplied through the environment. It does not choose a provider or region. AWS, `eu-west-2` (London), App Runner, RDS for PostgreSQL, S3, CloudFront and Terraform are **proposals** that need review (including data residency, cost, backup retention and availability expectations) before anything is deployed.
 
 ## Core data model (database schema)
 
-The schema targets PostgreSQL, the engine configured for the database in `infra/terraform/`. It is a schema artifact only: it does not include application runtime code, a migration runner, or any deployment. The migration is not applied to any database by this repository; applying it to a live or managed database is separate work.
+The schema targets PostgreSQL, the engine configured for the database in `infra/terraform/`. It is a schema artifact only: it does not include application runtime code, a migration runner, or any deployment. The migrations are not applied to any database by this repository; applying them to a live or managed database is separate work.
 
 | File | Purpose |
 | --- | --- |
 | `db/migrations/001_core_data_model.sql` | Numbered, plain SQL migration creating `categories`, `menu_items`, `orders`, `order_lines`, `settings` and `admin_users`. |
-| `db/tests/core_data_model_test.sql` | Standalone SQL test script checking constraints, uniqueness, delete protection and order-line snapshots. |
+| `db/migrations/002_protect_settings_singleton.sql` | Append-only migration that refuses `DELETE` and `TRUNCATE` on `settings` and adds the fail-closed `ordering_status` view. |
+| `db/tests/core_data_model_test.sql` | Standalone SQL test script checking constraints, uniqueness, delete protection, order-line snapshots, settings protection and the fail-closed ordering contract. |
+
+Migrations are append-only: an applied migration is never edited, and later changes are added as new numbered files that are applied in order.
 
 Design notes:
 
@@ -21,13 +24,26 @@ Design notes:
 - **Orders** have a unique `order_number` (uniqueness only; the generation strategy belongs to the application), a `status` limited to `Pending Acceptance` (the default), `Confirmed`, `Preparing`, `Ready`, `Completed` and `Declined`, customer name, phone, optional email, `fulfilment_method` (`collection` or `delivery`), instructions, total and timestamps. Delivery orders require address line, town/city and postcode; collection orders must leave all three empty.
 - **Order lines** store a snapshot of the item name, unit price and quantity at submission. They reference `menu_items` with `ON DELETE RESTRICT`, so a menu item used by any order cannot be hard-deleted; availability is a separate flag (`is_available`). Editing a menu item or making it unavailable never changes existing order lines.
 - **Categories** are flat (name and sort order). A menu item may have no category (`category_id` is nullable); whether every item must have one is left to the application. Deleting a category leaves its items uncategorised.
-- **Settings** is a singleton row holding the `ordering_enabled` flag. **Admin users** hold a unique (case-insensitive) email, a password hash and an `is_active` flag; hashing and sign-in are application behavior.
+- **Settings** is a singleton row holding the `ordering_enabled` flag. Migration 002 refuses `DELETE` and `TRUNCATE` on `settings` (SQLSTATE `23001`, `restrict_violation`); `UPDATE` is still allowed, so the flag stays manageable. **Admin users** hold a unique (case-insensitive) email, a password hash and an `is_active` flag; hashing and sign-in are application behavior.
 - Customer contact details are stored for fulfilment; retention and privacy requirements (e.g. UK GDPR) need to be confirmed separately.
 
-To verify against a scratch PostgreSQL database (the test script runs in a transaction and rolls back its changes):
+### Ordering flag contract: fail closed
+
+If the settings row is missing, or cannot be read for any reason, **ordering is disabled, never enabled**. There is no application code in this repository yet, so the contract is stated here and expressed in the database:
+
+- Consumers should read the flag through the view `ordering_status`, which always returns exactly one row. Its `ordering_enabled` column is the value from the settings row, or `false` when no settings row exists.
+- Any error while reading the flag (connection failure, permission error, timeout, missing relation, unexpected result) must be treated by the application as "ordering disabled".
+- Consumers must not read `settings` directly and treat an empty result as enabled, and must not default to enabled.
+- The triggers on `settings` guard ordinary `DELETE` and `TRUNCATE` statements. They can be disabled by sufficiently privileged database roles (for example the table owner or a superuser), so they do not replace access control, and the view remains the fail-closed fallback.
+- The SQL tests verify the absent-row behavior of the database only. Handling of unreadable settings is an application responsibility that cannot be tested here.
+
+### Validating on a scratch database
+
+On a clean scratch PostgreSQL database, apply the migrations in order and then run the tests (the test script runs in a transaction and rolls back its changes). The role used should own the tables, because the absent-row test temporarily disables a trigger on `settings`.
 
 ```sh
 psql -v ON_ERROR_STOP=1 -f db/migrations/001_core_data_model.sql "$DATABASE_URL"
+psql -v ON_ERROR_STOP=1 -f db/migrations/002_protect_settings_singleton.sql "$DATABASE_URL"
 psql -v ON_ERROR_STOP=1 -f db/tests/core_data_model_test.sql "$DATABASE_URL"
 ```
 
