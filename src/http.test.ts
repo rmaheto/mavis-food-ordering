@@ -3,6 +3,8 @@ import assert from "node:assert/strict";
 import { EventEmitter } from "node:events";
 import type { Server } from "node:http";
 import type { AddressInfo } from "node:net";
+import { rootCertificates } from "node:tls";
+import { Database } from "./database.ts";
 import { createApp, defaultRoutes, installShutdown, routeKey, shutdown } from "./http.ts";
 import type { Routes } from "./http.ts";
 
@@ -85,5 +87,83 @@ test("SIGTERM and SIGINT close the server", async () => {
     assert.equal(server.listening, false);
     assert.equal(target.listenerCount("SIGTERM"), 0);
     assert.equal(target.listenerCount("SIGINT"), 0);
+  }
+});
+
+test("GET /ready answers 200 when the readiness check succeeds", async () => {
+  const { server, base } = await start(defaultRoutes(async () => true));
+  try {
+    const res = await fetch(`${base}/ready`);
+    assert.equal(res.status, 200);
+    assert.deepEqual(await res.json(), { status: "ready" });
+  } finally {
+    await shutdown(server);
+  }
+});
+
+test("GET /ready answers a generic 503 when the check fails, throws or is absent", async () => {
+  const marker = "MARKER_VALUE_12345";
+  const checks = [
+    async () => false,
+    async () => {
+      throw new Error(marker);
+    },
+    undefined,
+  ];
+  for (const check of checks) {
+    const { server, base } = await start(defaultRoutes(check));
+    try {
+      const res = await fetch(`${base}/ready`);
+      const text = await res.text();
+      assert.equal(res.status, 503);
+      assert.deepEqual(JSON.parse(text), { status: "unavailable" });
+      assert.ok(!text.includes(marker));
+      assert.equal((await fetch(`${base}/`)).status, 200);
+    } finally {
+      await shutdown(server);
+    }
+  }
+});
+
+test("GET /ready answers 503 with an unreachable database and GET / stays 200", async () => {
+  const db = new Database(
+    {
+      host: "db.example.internal",
+      port: 5432,
+      name: "appdb",
+      ca: rootCertificates[0] as string,
+      secretArn: "arn:aws:secretsmanager:eu-west-1:123456789012:secret:example/db-AbCdEf",
+      region: "eu-west-1",
+    },
+    {
+      fetchSecret: async () => {
+        throw new Error("unreachable");
+      },
+    },
+  );
+  const { server, base } = await start(defaultRoutes(() => db.ready()));
+  try {
+    assert.equal((await fetch(`${base}/ready`)).status, 503);
+    assert.equal((await fetch(`${base}/`)).status, 200);
+    assert.equal(server.listening, true);
+  } finally {
+    await shutdown(server);
+    await db.close();
+  }
+});
+
+test("GET / does not consult the readiness check", async () => {
+  let calls = 0;
+  const { server, base } = await start(
+    defaultRoutes(async () => {
+      calls += 1;
+      return false;
+    }),
+  );
+  try {
+    assert.equal((await fetch(`${base}/`)).status, 200);
+    assert.equal(calls, 0);
+  } finally {
+    await shutdown(server);
   }
 });

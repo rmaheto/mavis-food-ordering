@@ -1,6 +1,7 @@
 import { ConfigError, loadConfig } from "./config.ts";
 import type { Config } from "./config.ts";
-import { createApp, installShutdown } from "./http.ts";
+import { Database } from "./database.ts";
+import { createApp, defaultRoutes, installShutdown } from "./http.ts";
 
 // Process entry point. Nothing else in src/ starts the server on import.
 let config: Config;
@@ -11,7 +12,17 @@ try {
   process.exit(1);
 }
 
-const server = createApp();
+// Lazy: no secret is read and no connection is made until the first query.
+const database = new Database({
+  host: config.db.host,
+  port: config.db.port,
+  name: config.db.name,
+  ca: config.db.ca,
+  secretArn: config.db.secretArn,
+  region: config.region,
+});
+
+const server = createApp(defaultRoutes(() => database.ready()));
 server.once("error", () => {
   console.error("Server failed to start");
   process.exit(1);
@@ -20,6 +31,11 @@ server.listen(config.port, () => {
   console.log(`Listening on port ${config.port}`);
 });
 
-void installShutdown(server).then(() => {
-  console.log("Server closed");
-});
+void installShutdown(server)
+  .then(() => {
+    console.log("Server closed");
+    return database.close();
+  })
+  .then(() => {
+    console.log("Database pool closed");
+  });
