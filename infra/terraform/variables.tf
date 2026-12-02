@@ -65,7 +65,7 @@ variable "app_max_instances" {
 variable "health_check_path" {
   description = "HTTP path used for the service health check."
   type        = string
-  default     = "/"
+  default     = "/ready"
 }
 
 variable "app_environment" {
@@ -143,4 +143,34 @@ variable "db_skip_final_snapshot" {
   description = "Skip the final snapshot when the database is destroyed."
   type        = bool
   default     = false
+}
+
+variable "db_ca_file" {
+  description = "Path of the CA bundle inside the container, used to verify the database server certificate."
+  type        = string
+  default     = "/etc/ssl/rds/global-bundle.pem"
+}
+
+variable "db_parameter_group_family" {
+  description = "Parameter group family of the PostgreSQL engine version."
+  type        = string
+  default     = "postgres16"
+}
+
+variable "db_ca_cert_identifier" {
+  description = "Identifier of the CA certificate used by the database instance."
+  type        = string
+  default     = "rds-ca-rsa2048-g1"
+}
+
+variable "app_db_role" {
+  description = "Name of the least-privilege database role used by the application."
+  type        = string
+  default     = "mavis_app"
+}
+
+variable "migration_db_role" {
+  description = "Name of the database role used to run migrations."
+  type        = string
+  default     = "mavis_migrator"
 }

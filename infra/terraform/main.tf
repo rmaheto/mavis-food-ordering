@@ -13,7 +13,11 @@ locals {
 
   azs = slice(data.aws_availability_zones.available.names, 0, 2)
 
-  db_secret_arn = aws_db_instance.main.master_user_secret[0].secret_arn
+  # RDS-managed master secret: used only by the role provisioning one-off job.
+  master_db_secret_arn = aws_db_instance.main.master_user_secret[0].secret_arn
+
+  # Application credentials secret (value written later by the provisioning job).
+  db_secret_arn = aws_secretsmanager_secret.app.arn
 
   image_bucket_name = "${local.name}-images-${data.aws_caller_identity.current.account_id}-${var.aws_region}"
 
@@ -96,6 +100,14 @@ resource "aws_security_group" "db" {
     security_groups = [aws_security_group.app.id]
   }
 
+  ingress {
+    description     = "PostgreSQL from the one-off job security group"
+    from_port       = 5432
+    to_port         = 5432
+    protocol        = "tcp"
+    security_groups = [aws_security_group.jobs.id]
+  }
+
   lifecycle {
     create_before_destroy = true
   }
@@ -124,11 +136,15 @@ resource "aws_db_instance" "main" {
   db_name  = var.db_name
   username = var.db_username
 
-  # Master password is generated and stored by RDS in Secrets Manager.
+  # Master password is generated and stored by RDS in Secrets Manager. Only the
+  # role provisioning one-off job reads it; the application and migration
+  # credentials live in their own secrets.
   manage_master_user_password = true
 
   db_subnet_group_name   = aws_db_subnet_group.main.name
   vpc_security_group_ids = [aws_security_group.db.id]
+  parameter_group_name   = aws_db_parameter_group.main.name
+  ca_cert_identifier     = var.db_ca_cert_identifier
   publicly_accessible    = false
   multi_az               = var.db_multi_az
 
@@ -286,6 +302,7 @@ data "aws_iam_policy_document" "app_instance" {
     resources = [aws_s3_bucket.images.arn]
   }
 
+  # The application secret and the extra secrets only; never the master secret.
   statement {
     sid       = "ReadRuntimeSecrets"
     actions   = ["secretsmanager:GetSecretValue"]
@@ -364,14 +381,17 @@ resource "aws_apprunner_service" "app" {
       image_configuration {
         port = tostring(var.app_port)
 
-        # DB_SECRET_ARN is a plain value: the application reads the RDS-managed
-        # secret from Secrets Manager at runtime and parses its JSON
-        # (username, password).
+        # DB_SECRET_ARN is a plain value: the application reads its own
+        # database secret (not the RDS master secret) from Secrets Manager at
+        # runtime with its instance role and parses its JSON (username,
+        # password). DB_CA_FILE is the CA bundle path used to verify the
+        # server certificate.
         runtime_environment_variables = merge(var.app_environment, {
           DB_HOST        = aws_db_instance.main.address
           DB_PORT        = tostring(aws_db_instance.main.port)
           DB_NAME        = var.db_name
           DB_SECRET_ARN  = local.db_secret_arn
+          DB_CA_FILE     = var.db_ca_file
           IMAGE_BUCKET   = aws_s3_bucket.images.id
           IMAGE_BASE_URL = "https://${aws_cloudfront_distribution.images.domain_name}"
           APP_REGION     = var.aws_region
