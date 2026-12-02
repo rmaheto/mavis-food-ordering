@@ -234,6 +234,8 @@ test("integration: a failing file leaves an unfinished row and releases lock and
       );
       const lock = await check.query(`SELECT pg_try_advisory_lock(${LOCK_KEY}) AS got`);
       assert.equal(lock.rows[0].got, true);
+      const unlock = await check.query(`SELECT pg_advisory_unlock(${LOCK_KEY}) AS released`);
+      assert.equal(unlock.rows[0].released, true);
       let others = 1;
       for (let attempt = 0; attempt < 40 && others > 0; attempt += 1) {
         const result = await check.query(
