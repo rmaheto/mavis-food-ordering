@@ -1,0 +1,19 @@
+# Runtime image: dependencies from the lockfile, TypeScript run directly by Node.
+FROM docker.io/library/node:24.22.3-bookworm-slim@sha256:873f586f3794f52281bd039bf02c048a0be08fde619338f9941bad1eb6b34530
+
+WORKDIR /app
+
+COPY package.json package-lock.json ./
+RUN npm ci --omit=dev && npm cache clean --force
+
+COPY src ./src
+RUN find src -name '*.test.ts' -delete
+
+COPY db/migrations ./db/migrations
+
+USER node
+EXPOSE 8080
+
+# The migration command is run deliberately by overriding this command:
+#   node src/migration.ts
+CMD ["node", "src/main.ts"]
