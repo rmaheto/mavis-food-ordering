@@ -2,6 +2,7 @@ import { ConfigError, loadConfig } from "./config.ts";
 import type { Config } from "./config.ts";
 import { Database } from "./database.ts";
 import { createApp, defaultRoutes, installShutdown } from "./http.ts";
+import { schemaReady } from "./schema-readiness.ts";
 
 // Process entry point. Nothing else in src/ starts the server on import.
 let config: Config;
@@ -22,7 +23,11 @@ const database = new Database({
   region: config.region,
 });
 
-const server = createApp(defaultRoutes(() => database.ready()));
+// Ready only when the database answers and the ledger shows the schema applied.
+// The schema check only reads; start-up never migrates.
+const ready = async (): Promise<boolean> => (await database.ready()) && (await schemaReady(database));
+
+const server = createApp(defaultRoutes(ready));
 server.once("error", () => {
   console.error("Server failed to start");
   process.exit(1);
