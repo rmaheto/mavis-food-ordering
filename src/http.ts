@@ -4,6 +4,8 @@ import type { EventEmitter } from "node:events";
 
 export type Handler = (req: IncomingMessage, res: ServerResponse) => void | Promise<void>;
 export type Routes = Map<string, Handler>;
+// Resolves true only when the database answered a query.
+export type Readiness = () => Promise<boolean>;
 
 export function routeKey(method: string, path: string): string {
   return `${method} ${path}`;
@@ -15,11 +17,25 @@ function sendJson(res: ServerResponse, status: number, body: unknown): void {
 }
 
 // The single place where routes are registered. Later objectives extend it.
-export function defaultRoutes(): Routes {
+export function defaultRoutes(readiness?: Readiness): Routes {
   const routes: Routes = new Map();
   // Liveness: the deployment health-check path; depends on nothing external.
   routes.set(routeKey("GET", "/"), (_req, res) => {
     sendJson(res, 200, { status: "ok" });
+  });
+  // Readiness: 200 only when the database answers; otherwise a generic 503.
+  routes.set(routeKey("GET", "/ready"), async (_req, res) => {
+    let ready = false;
+    try {
+      ready = readiness !== undefined && (await readiness());
+    } catch {
+      ready = false;
+    }
+    if (ready) {
+      sendJson(res, 200, { status: "ready" });
+    } else {
+      sendJson(res, 503, { status: "unavailable" });
+    }
   });
   return routes;
 }

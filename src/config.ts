@@ -1,6 +1,9 @@
 // Start-up configuration: read and validated once, never connects to anything.
 // Errors name the offending variable and never its value.
 
+import { X509Certificate } from "node:crypto";
+import { readFileSync } from "node:fs";
+
 export interface Config {
   readonly port: number;
   readonly region: string;
@@ -9,6 +12,8 @@ export interface Config {
     readonly port: number;
     readonly name: string;
     readonly secretArn: string;
+    readonly caFile: string;
+    readonly ca: string;
   };
 }
 
@@ -21,7 +26,7 @@ export class ConfigError extends Error {
   }
 }
 
-const HOST = /^[A-Za-z0-9]([A-Za-z0-9.-]{0,251}[A-Za-z0-9])?$/;
+const DNS_LABEL = /^[A-Za-z0-9]([A-Za-z0-9-]{0,61}[A-Za-z0-9])?$/;
 const DB_NAME = /^[A-Za-z_][A-Za-z0-9_$]{0,62}$/;
 const SECRET_ARN =
   /^arn:aws[a-z-]*:secretsmanager:[a-z0-9-]+:\d{12}:secret:[A-Za-z0-9/_+=.@-]+$/;
@@ -42,6 +47,28 @@ function matching(env: NodeJS.ProcessEnv, name: string, pattern: RegExp, max = 2
   return value;
 }
 
+// A DNS name: at most 253 characters, dot-separated labels of 1 to 63 letters,
+// digits and hyphens, none starting or ending with a hyphen, none empty.
+function hostname(env: NodeJS.ProcessEnv, name: string): string {
+  const value = required(env, name);
+  if (value.length > 253 || !value.split(".").every((label) => DNS_LABEL.test(label))) {
+    throw new ConfigError(name, "malformed");
+  }
+  return value;
+}
+
+// The CA file must be readable and parse as a certificate.
+function certificateAuthority(env: NodeJS.ProcessEnv, name: string): { caFile: string; ca: string } {
+  const caFile = required(env, name);
+  try {
+    const ca = readFileSync(caFile, "utf8");
+    new X509Certificate(ca);
+    return { caFile, ca };
+  } catch {
+    throw new ConfigError(name, "malformed");
+  }
+}
+
 function parsePort(name: string, value: string): number {
   const port = PORT.test(value) ? Number(value) : 0;
   if (port < 1 || port > 65535) throw new ConfigError(name, "malformed");
@@ -49,12 +76,13 @@ function parsePort(name: string, value: string): number {
 }
 
 export function loadConfig(env: NodeJS.ProcessEnv): Config {
-  const host = matching(env, "DB_HOST", HOST, 253);
+  const host = hostname(env, "DB_HOST");
   const dbPort = parsePort("DB_PORT", required(env, "DB_PORT"));
   const name = matching(env, "DB_NAME", DB_NAME, 63);
   const secretArn = matching(env, "DB_SECRET_ARN", SECRET_ARN, 2048);
+  const { caFile, ca } = certificateAuthority(env, "DB_CA_FILE");
   const region = matching(env, "APP_REGION", REGION, 32);
   const rawPort = env["PORT"];
   const port = rawPort === undefined ? DEFAULT_PORT : parsePort("PORT", rawPort);
-  return { port, region, db: { host, port: dbPort, name, secretArn } };
+  return { port, region, db: { host, port: dbPort, name, secretArn, caFile, ca } };
 }
