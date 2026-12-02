@@ -168,7 +168,12 @@ test("close ends the pool and later use is refused", async () => {
 
 test("a server without TLS is never used in plaintext", async () => {
   const received: Buffer[] = [];
+  const sockets = new Set<net.Socket>();
   const server = net.createServer((socket) => {
+    sockets.add(socket);
+    socket.on("close", () => {
+      sockets.delete(socket);
+    });
     socket.on("error", () => {});
     socket.on("data", (chunk) => {
       received.push(chunk);
@@ -188,7 +193,9 @@ test("a server without TLS is never used in plaintext", async () => {
     assert.equal(Buffer.concat(received).length, 8);
   } finally {
     await db.close();
-    server.closeAllConnections();
+    for (const socket of sockets) {
+      socket.destroy();
+    }
     await new Promise<void>((resolve) => server.close(() => resolve()));
   }
 });
