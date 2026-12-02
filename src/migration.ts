@@ -12,6 +12,7 @@ import { ConfigError, loadConfig } from "./config.ts";
 import type { Config } from "./config.ts";
 import { secretsManagerFetcher } from "./database.ts";
 import type { SecretFetcher } from "./database.ts";
+import { LEDGER_DDL } from "./ledger.ts";
 import { LEDGER_TABLE } from "./schema-readiness.ts";
 
 const { Client } = pg;
@@ -205,11 +206,8 @@ export async function migrate(options: MigrateOptions): Promise<string[]> {
     const result = await client.query(`SELECT pg_try_advisory_lock(${LOCK_KEY}) AS locked`);
     locked = result.rows[0]?.locked === true;
     if (!locked) throw new MigrationError("lock_held");
-    await client.query(
-      `CREATE TABLE IF NOT EXISTS ${LEDGER_TABLE} (` +
-        "number integer PRIMARY KEY, name text NOT NULL, sha256 text NOT NULL, " +
-        "started_at timestamptz NOT NULL DEFAULT now(), applied_at timestamptz)",
-    );
+    // The ledger table comes from the shared definition.
+    await client.query(LEDGER_DDL);
     const ledger = await client.query(
       `SELECT number, name, sha256, applied_at IS NOT NULL AS applied FROM ${LEDGER_TABLE} ORDER BY number`,
     );
