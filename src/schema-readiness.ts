@@ -9,7 +9,7 @@ export interface Queryable {
 }
 
 const READY_QUERY =
-  `SELECT (EXISTS (SELECT 1 FROM ${LEDGER_TABLE} WHERE number >= ${REQUIRED_SCHEMA_VERSION} ` +
+  `SELECT (EXISTS (SELECT 1 FROM ${LEDGER_TABLE} WHERE number = ${REQUIRED_SCHEMA_VERSION} ` +
   `AND applied_at IS NOT NULL) AND NOT EXISTS (SELECT 1 FROM ${LEDGER_TABLE} ` +
   `WHERE applied_at IS NULL)) AS ready`;
 
