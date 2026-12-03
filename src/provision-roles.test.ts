@@ -118,7 +118,7 @@ test("integration: least-privilege logins, ledger access and safe logs", { skip:
       assert.equal(role["rolinherit"], false);
     }
     const memberships = await migration.query(
-      "SELECT 1 FROM pg_auth_members WHERE member=(SELECT oid FROM pg_roles WHERE rolname=$1) OR roleid=(SELECT oid FROM pg_roles WHERE rolname=ANY($2))",
+      "SELECT 1 FROM pg_auth_members WHERE member=(SELECT oid FROM pg_roles WHERE rolname=$1) OR roleid IN (SELECT oid FROM pg_roles WHERE rolname=ANY($2))",
       [f.bootstrap, [f.app, f.migration]],
     );
     assert.equal(memberships.rowCount, 0);
