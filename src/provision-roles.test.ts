@@ -1,0 +1,193 @@
+import test from "node:test";
+import assert from "node:assert/strict";
+import { randomBytes } from "node:crypto";
+import { readFileSync } from "node:fs";
+import pg from "pg";
+import type { Client as PgClient } from "pg";
+import { LEDGER_TABLE } from "./schema-readiness.ts";
+import { provisionRoles, ProvisionRolesError } from "./provision-roles.ts";
+
+const sourceEnv = process.env;
+const live = ["HOST", "DATABASE", "USER", "PASSWORD", "CA"].every((suffix) => {
+  const value = sourceEnv[`ACP_TEST_PG${suffix}`];
+  return value !== undefined && value !== "";
+});
+const value = (suffix: string) => sourceEnv[`ACP_TEST_PG${suffix}`] as string;
+const randomName = (prefix: string) => `${prefix}_${randomBytes(5).toString("hex")}`;
+const quote = (name: string) => `"${name.replaceAll('"', '""')}"`;
+
+async function connect(database: string, username = value("USER"), password = value("PASSWORD")): Promise<PgClient> {
+  const client = new pg.Client({
+    host: value("HOST"), port: Number(sourceEnv["ACP_TEST_PGPORT"] ?? "5432"), database,
+    user: username, password, ssl: { ca: readFileSync(value("CA"), "utf8"), rejectUnauthorized: true },
+    connectionTimeoutMillis: 5000,
+  });
+  client.on("error", () => {});
+  await client.connect();
+  return client;
+}
+interface Fixture {
+  readonly database: string; readonly bootstrap: string; readonly bootstrapPassword: string;
+  readonly app: string; readonly migration: string; readonly secrets: Map<string, string>;
+  readonly logs: string[]; readonly openAs: (role: string, password: string) => Promise<PgClient>;
+  readonly run: (extra?: NodeJS.ProcessEnv, writer?: (arn: string, data: string) => Promise<void>) => Promise<void>;
+}
+async function withFixture(
+  run: (fixture: Fixture) => Promise<void>,
+  setup?: (admin: PgClient, db: string) => Promise<void>,
+): Promise<void> {
+  const database = randomName("acp_prov_db");
+  const bootstrap = randomName("acp_boot");
+  const bootstrapPassword = randomBytes(24).toString("base64url");
+  const app = randomName("acp_app");
+  const migration = randomName("acp_mig");
+  const admin = await connect(value("DATABASE"));
+  const opened: PgClient[] = [];
+  const secrets = new Map<string, string>();
+  const logs: string[] = [];
+  const oldLog = console.log;
+  try {
+    await admin.query(`CREATE ROLE ${quote(bootstrap)} LOGIN CREATEROLE NOSUPERUSER NOCREATEDB PASSWORD '${bootstrapPassword}'`);
+    await admin.query(`CREATE DATABASE ${quote(database)} OWNER ${quote(bootstrap)}`);
+    if (setup) await setup(admin, database);
+    const environment: NodeJS.ProcessEnv = {
+      DB_HOST: value("HOST"), DB_PORT: sourceEnv["ACP_TEST_PGPORT"] ?? "5432", DB_NAME: database,
+      DB_CA_FILE: value("CA"), APP_REGION: "eu-west-1", MASTER_DB_SECRET_ARN: "master-secret",
+      DB_SECRET_ARN: "app-secret", MIGRATION_DB_SECRET_ARN: "migration-secret",
+      APP_DB_ROLE: app, MIGRATION_DB_ROLE: migration,
+    };
+    const openAs = async (role: string, password: string) => {
+      const client = await connect(database, role, password);
+      opened.push(client);
+      return client;
+    };
+    const execute = async (extra: NodeJS.ProcessEnv = {}, writer?: (arn: string, data: string) => Promise<void>) => {
+      await provisionRoles({
+        env: { ...environment, ...extra },
+        fetchSecret: async () => JSON.stringify({ username: bootstrap, password: bootstrapPassword }),
+        putSecret: writer ?? (async (arn, data) => { secrets.set(arn, data); }),
+      });
+    };
+    console.log = (...args: unknown[]) => { logs.push(args.map(String).join(" ")); };
+    await run({ database, bootstrap, bootstrapPassword, app, migration, secrets, logs, openAs, run: execute });
+  } finally {
+    console.log = oldLog;
+    for (const client of opened) await client.end().catch(() => {});
+    await admin.query(`DROP DATABASE IF EXISTS ${quote(database)} WITH (FORCE)`).catch(() => {});
+    for (const role of [app, migration, bootstrap]) {
+      await admin.query(`DROP OWNED BY ${quote(role)}`).catch(() => {});
+      await admin.query(`DROP ROLE IF EXISTS ${quote(role)}`).catch(() => {});
+    }
+    await admin.end().catch(() => {});
+  }
+}
+function credentials(raw: string | undefined) {
+  assert.ok(raw);
+  return JSON.parse(raw) as { username: string; password: string };
+}
+
+test("role names are checked before secret retrieval", async () => {
+  const env = { APP_DB_ROLE: "same", MIGRATION_DB_ROLE: "same" } as NodeJS.ProcessEnv;
+  await assert.rejects(
+    provisionRoles({ env, fetchSecret: async () => { throw new Error("must not fetch"); }, putSecret: async () => {} }),
+    (error: unknown) => error instanceof ProvisionRolesError && error.step === "configuration",
+  );
+});
+
+test("integration: least-privilege logins, ledger access and safe logs", { skip: !live }, async () => {
+  await withFixture(async (f) => {
+    await f.run();
+    const appCred = credentials(f.secrets.get("app-secret"));
+    const migrationCred = credentials(f.secrets.get("migration-secret"));
+    const app = await f.openAs(f.app, appCred.password);
+    const migration = await f.openAs(f.migration, migrationCred.password);
+    await migration.query("CREATE TABLE provisioned_data (value integer)");
+    await migration.query("INSERT INTO provisioned_data VALUES (1)");
+    await app.query("SELECT * FROM provisioned_data");
+    await app.query("INSERT INTO provisioned_data VALUES (2)");
+    await app.query(`SELECT * FROM ${LEDGER_TABLE}`);
+    await assert.rejects(app.query(`INSERT INTO ${LEDGER_TABLE} (number,name,sha256) VALUES (88,'x','y')`));
+    await assert.rejects(app.query("CREATE TABLE app_forbidden (value integer)"));
+    const roles = await migration.query(
+      "SELECT rolname, rolsuper, rolcreatedb, rolcreaterole, rolreplication, rolbypassrls, rolinherit FROM pg_roles WHERE rolname = ANY($1)",
+      [[f.app, f.migration]],
+    );
+    assert.equal(roles.rows.length, 2);
+    for (const role of roles.rows as Array<Record<string, unknown>>) {
+      for (const attribute of ["rolsuper", "rolcreatedb", "rolcreaterole", "rolreplication", "rolbypassrls"]) assert.equal(role[attribute], false);
+      assert.equal(role["rolinherit"], false);
+    }
+    const memberships = await migration.query(
+      "SELECT 1 FROM pg_auth_members WHERE member=(SELECT oid FROM pg_roles WHERE rolname=$1) OR roleid IN (SELECT oid FROM pg_roles WHERE rolname=ANY($2))",
+      [f.bootstrap, [f.app, f.migration]],
+    );
+    assert.equal(memberships.rowCount, 0);
+    for (const secret of f.secrets.values()) assert.ok(!f.logs.join("\n").includes(credentials(secret).password));
+    assert.ok(!f.logs.join("\n").includes("SCRAM-SHA-256$"));
+  });
+});
+
+test("integration: rerun preserves roles and secrets, rotation invalidates old passwords", { skip: !live }, async () => {
+  await withFixture(async (f) => {
+    await f.run();
+    const first = new Map(f.secrets);
+    await f.run();
+    assert.deepEqual(f.secrets, first);
+    const oldApp = credentials(first.get("app-secret"));
+    const oldMigration = credentials(first.get("migration-secret"));
+    await f.run({ ROTATE_DB_CREDENTIALS: "true" });
+    const newApp = credentials(f.secrets.get("app-secret"));
+    const newMigration = credentials(f.secrets.get("migration-secret"));
+    assert.notEqual(newApp.password, oldApp.password);
+    assert.notEqual(newMigration.password, oldMigration.password);
+    await assert.rejects(connect(f.database, f.app, oldApp.password));
+    await assert.rejects(connect(f.database, f.migration, oldMigration.password));
+    await (await f.openAs(f.app, newApp.password)).query("SELECT 1");
+  });
+});
+
+test("integration: invalid and equal names, privileged roles and foreign ownership are refused", { skip: !live }, async () => {
+  await withFixture(async (f) => {
+    await assert.rejects(f.run({ APP_DB_ROLE: "BadName" }), /role names/);
+    await assert.rejects(f.run({ MIGRATION_DB_ROLE: f.app }), /roles must differ/);
+  });
+  await withFixture(async (f) => {
+    const admin = await connect(value("DATABASE"));
+    try {
+      await admin.query(`CREATE ROLE ${quote(f.app)} LOGIN CREATEROLE`);
+      await assert.rejects(f.run(), /incompatible role/);
+    } finally {
+      await admin.query(`DROP ROLE IF EXISTS ${quote(f.app)}`).catch(() => {});
+      await admin.end();
+    }
+  });
+  const foreign = randomName("acp_foreign");
+  try {
+    await withFixture(async (f) => {
+      await assert.rejects(f.run(), /foreign-owned object/);
+      assert.equal(f.secrets.size, 0);
+    }, async (admin, db) => {
+      await admin.query(`CREATE ROLE ${quote(foreign)} LOGIN`);
+      const owner = await connect(db);
+      try {
+        await owner.query("CREATE TABLE public.foreign_data (value integer)");
+        await owner.query(`ALTER TABLE public.foreign_data OWNER TO ${quote(foreign)}`);
+      } finally { await owner.end(); }
+    });
+  } finally {
+    const admin = await connect(value("DATABASE"));
+    await admin.query(`DROP ROLE IF EXISTS ${quote(foreign)}`).catch(() => {});
+    await admin.end();
+  }
+});
+
+test("integration: failed secret write reports committed rotation recovery", { skip: !live }, async () => {
+  await withFixture(async (f) => {
+    let persisted: string | undefined;
+    await assert.rejects(f.run({}, async (_arn, data) => { persisted = data; throw new Error("write failed"); }), /rerun with rotation is required/);
+    assert.ok(persisted);
+    const password = credentials(persisted).password;
+    const login = await f.openAs(f.app, password);
+    await login.query("SELECT 1");
+  });
+});
