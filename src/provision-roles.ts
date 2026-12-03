@@ -171,7 +171,7 @@ export async function provisionRoles(options: ProvisionRolesOptions): Promise<vo
     action = "reset migration role";
     await client.query("RESET ROLE");
     action = "revoke temporary membership";
-    await client.query(`REVOKE ${ident(config.migrationRole)} FROM ${ident(bootstrap.username)} GRANTED BY ${ident(bootstrap.username)}`);
+    await client.query(`REVOKE ${ident(config.migrationRole)} FROM ${ident(bootstrap.username)}`);
     const residualMemberships = await client.query(
       "SELECT 1 FROM pg_auth_members WHERE member=(SELECT oid FROM pg_roles WHERE rolname=$1) OR roleid IN (SELECT oid FROM pg_roles WHERE rolname=ANY($2)) LIMIT 1",
       [bootstrap.username, [config.appRole, config.migrationRole]],
