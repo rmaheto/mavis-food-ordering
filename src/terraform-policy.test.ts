@@ -8,9 +8,14 @@ interface HclBlock {
 }
 
 const terraformDirectory = new URL("../infra/terraform/", import.meta.url);
-const terraformFiles = readdirSync(terraformDirectory)
-  .filter((file) => file.endsWith(".tf"))
-  .map((file) => readFileSync(new URL(file, terraformDirectory), "utf8"));
+function terraformSourceFiles(directory: URL): string[] {
+  return readdirSync(directory, { withFileTypes: true }).flatMap((entry) => {
+    const path = new URL(entry.name, directory);
+    if (entry.isDirectory()) return terraformSourceFiles(new URL(`${entry.name}/`, directory));
+    return entry.isFile() && entry.name.endsWith(".tf") ? [readFileSync(path, "utf8")] : [];
+  });
+}
+const terraformFiles = terraformSourceFiles(terraformDirectory);
 const terraformText = terraformFiles.join("\n");
 const ecsText = readFileSync(new URL("../infra/terraform/ecs.tf", import.meta.url), "utf8");
 const dockerText = readFileSync(new URL("../Dockerfile", import.meta.url), "utf8");
@@ -123,6 +128,11 @@ function compact(value: string | undefined): string {
 function strings(value: string | undefined): string[] {
   if (value === undefined) return [];
   return [...value.matchAll(/"((?:\\.|[^"\\])*)"/g)].map((match) => match[1] as string);
+}
+
+function securityGroupReferences(value: string | undefined): string[] {
+  if (value === undefined) return [];
+  return [...value.matchAll(/aws_security_group\.[A-Za-z0-9_]+\.id/g)].map((match) => match[0]);
 }
 
 function references(value: string | undefined): string[] {
@@ -299,4 +309,116 @@ test("database CA path matches the bundle installed in the Docker image", () => 
   const installedPath = addLine?.split(/\s+/)[4];
   assert.ok(installedPath, "Dockerfile must install the database CA bundle");
   assert.equal(configuredPath, installedPath, "db_ca_file must equal the Dockerfile CA bundle path");
+});
+
+test("application security group has no inline ingress or egress", () => {
+  const app = requiredBlock(terraformText, "resource", "aws_security_group", "app");
+  assert.equal(childBlocks(app.body, "ingress").length, 0, "Application security group must not define inline ingress rules");
+  assert.equal(childBlocks(app.body, "egress").length, 0, "Application security group must not define inline egress rules");
+});
+
+test("application security group has exactly its two narrow standalone egress rules", () => {
+  const rules = blocks(terraformText, 'resource\\s+"aws_vpc_security_group_egress_rule"\\s+"[^\\"]+"')
+    .filter((rule) => compact(expression(rule.body, "security_group_id")) === "aws_security_group.app.id");
+  assert.equal(rules.length, 2, "Application egress must contain exactly two rules");
+  const actual = rules.map((rule) => {
+    assert.ok(strings(expression(rule.body, "description"))[0]?.length, "Each application egress rule must have a description");
+    assert.equal(expression(rule.body, "cidr_ipv4"), undefined, "Application egress must not use an IPv4 CIDR destination");
+    assert.equal(expression(rule.body, "cidr_ipv6"), undefined, "Application egress must not use an IPv6 CIDR destination");
+    assert.equal(expression(rule.body, "prefix_list_id"), undefined, "Application egress must not use a prefix list destination");
+    return {
+      from: compact(expression(rule.body, "from_port")),
+      to: compact(expression(rule.body, "to_port")),
+      protocol: compact(expression(rule.body, "ip_protocol")),
+      destination: compact(expression(rule.body, "referenced_security_group_id")),
+    };
+  }).sort((left, right) => left.from.localeCompare(right.from));
+  assert.deepEqual(actual, [
+    { from: "443", to: "443", protocol: '"tcp"', destination: "aws_security_group.endpoints.id" },
+    { from: "5432", to: "5432", protocol: '"tcp"', destination: "aws_security_group.db.id" },
+  ], "Application egress must be TCP 443 to endpoints and TCP 5432 to the database only");
+});
+
+test("Terraform security group rules do not allow all protocols or broad egress destinations", () => {
+  const groups = blocks(terraformText, 'resource\\s+"aws_security_group"\\s+"[^\\"]+"');
+  for (const group of groups) {
+    for (const direction of ["ingress", "egress"]) {
+      for (const rule of childBlocks(group.body, direction)) {
+        assert.notEqual(compact(expression(rule.body, "protocol")), '"-1"', "No security group rule may allow all protocols");
+        if (direction === "egress") {
+          for (const attribute of ["cidr_blocks", "ipv6_cidr_blocks"]) {
+            assert.ok(!strings(expression(rule.body, attribute)).some((cidr) => cidr === "0.0.0.0/0" || cidr === "::/0"), "No security group egress may target the internet");
+          }
+        }
+      }
+    }
+  }
+  const egressRules = blocks(terraformText, 'resource\\s+"aws_vpc_security_group_egress_rule"\\s+"[^\\"]+"');
+  for (const rule of egressRules) {
+    assert.notEqual(compact(expression(rule.body, "ip_protocol")), '"-1"', "No standalone security group rule may allow all protocols");
+    for (const attribute of ["cidr_ipv4", "cidr_ipv6"]) {
+      const destination = strings(expression(rule.body, attribute));
+      assert.ok(!destination.includes("0.0.0.0/0") && !destination.includes("::/0"), "No standalone egress rule may target the internet");
+    }
+  }
+  const ingressRules = blocks(terraformText, 'resource\\s+"aws_vpc_security_group_ingress_rule"\\s+"[^\\"]+"');
+  for (const rule of ingressRules) {
+    assert.notEqual(compact(expression(rule.body, "ip_protocol")), '"-1"', "No standalone security group rule may allow all protocols");
+  }
+  const legacyRules = blocks(terraformText, 'resource\\s+"aws_security_group_rule"\\s+"[^\\"]+"');
+  for (const rule of legacyRules) {
+    assert.notEqual(compact(expression(rule.body, "protocol")), '"-1"', "No security group rule may allow all protocols");
+    if (strings(expression(rule.body, "type")).includes("egress")) {
+      for (const attribute of ["cidr_blocks", "ipv6_cidr_blocks"]) {
+        assert.ok(!strings(expression(rule.body, attribute)).some((cidr) => cidr === "0.0.0.0/0" || cidr === "::/0"), "No security group egress rule may target the internet");
+      }
+    }
+  }
+});
+
+test("no ingress rule resource attaches to the application security group", () => {
+  const ingressRules = [
+    ...blocks(terraformText, 'resource\\s+"aws_vpc_security_group_ingress_rule"\\s+"[^\\"]+"'),
+    ...blocks(terraformText, 'resource\\s+"aws_security_group_rule"\\s+"[^\\"]+"'),
+  ];
+  for (const rule of ingressRules) {
+    const attached = expression(rule.body, "security_group_id") ?? expression(rule.body, "group_id");
+    assert.notEqual(compact(attached), "aws_security_group.app.id", "No ingress rule resource may attach to the application security group");
+  }
+});
+
+test("database and endpoint ingress remain limited to application and one-off groups", () => {
+  const database = requiredBlock(terraformText, "resource", "aws_security_group", "db");
+  const databaseIngress = childBlocks(database.body, "ingress");
+  assert.equal(databaseIngress.length, 1, "Database security group must have one ingress rule");
+  assert.deepEqual(databaseIngress.map((rule) => ({
+    from: compact(expression(rule.body, "from_port")),
+    to: compact(expression(rule.body, "to_port")),
+    protocol: compact(expression(rule.body, "protocol")),
+    groups: securityGroupReferences(expression(rule.body, "security_groups")),
+    cidrs: strings(expression(rule.body, "cidr_blocks")),
+  })), [{
+    from: "5432",
+    to: "5432",
+    protocol: '"tcp"',
+    groups: ["aws_security_group.app.id", "aws_security_group.task.id"],
+    cidrs: [],
+  }], "Database ingress must allow TCP 5432 only from application and one-off groups");
+
+  const endpoints = requiredBlock(terraformText, "resource", "aws_security_group", "endpoints");
+  const endpointIngress = childBlocks(endpoints.body, "ingress");
+  assert.equal(endpointIngress.length, 1, "Endpoint security group must have one ingress rule");
+  assert.deepEqual(endpointIngress.map((rule) => ({
+    from: compact(expression(rule.body, "from_port")),
+    to: compact(expression(rule.body, "to_port")),
+    protocol: compact(expression(rule.body, "protocol")),
+    groups: securityGroupReferences(expression(rule.body, "security_groups")),
+    cidrs: strings(expression(rule.body, "cidr_blocks")),
+  })), [{
+    from: "443",
+    to: "443",
+    protocol: '"tcp"',
+    groups: ["aws_security_group.app.id", "aws_security_group.task.id"],
+    cidrs: [],
+  }], "Endpoint ingress must allow TCP 443 only from application and one-off groups");
 });
