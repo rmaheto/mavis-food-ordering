@@ -22,11 +22,20 @@ resource "aws_security_group" "task" {
   vpc_id      = aws_vpc.main.id
 
   egress {
-    description = "Connections to database and interface endpoints"
-    from_port   = 0
-    to_port     = 0
-    protocol    = "-1"
-    cidr_blocks = ["0.0.0.0/0"]
+    description = "PostgreSQL access within the VPC"
+    from_port   = 5432
+    to_port     = 5432
+    protocol    = "tcp"
+    cidr_blocks = [var.vpc_cidr]
+  }
+
+  egress {
+    description     = "HTTPS access within the VPC and to the S3 gateway"
+    from_port       = 443
+    to_port         = 443
+    protocol        = "tcp"
+    cidr_blocks     = [var.vpc_cidr]
+    prefix_list_ids = [aws_vpc_endpoint.s3.prefix_list_id]
   }
 }
 
