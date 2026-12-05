@@ -11,8 +11,10 @@ import { LEDGER_TABLE } from "./schema-readiness.ts";
 const { Client } = pg;
 const TIMEOUT_MS = 10_000;
 type Environment = NodeJS.ProcessEnv;
-export type ProvisionSecretFetcher = (arn: string) => Promise<string | undefined>;
-export type ProvisionSecretWriter = (arn: string, value: string) => Promise<void>;
+export interface ProvisionSecretFetchResult { readonly arn?: string; readonly secretString?: string }
+export interface ProvisionSecretWriteResult { readonly arn?: string }
+export type ProvisionSecretFetcher = (arn: string) => Promise<string | undefined | ProvisionSecretFetchResult>;
+export type ProvisionSecretWriter = (arn: string, value: string) => Promise<void | ProvisionSecretWriteResult>;
 export interface ProvisionRolesOptions {
   readonly env: Environment;
   readonly fetchSecret?: ProvisionSecretFetcher;
@@ -35,6 +37,10 @@ interface Credentials { username: string; password: string }
 interface ParsedSecretArn { partition: string; region: string; account: string; name: string }
 const REQUIRED = ["DB_HOST", "DB_PORT", "DB_NAME", "DB_CA_FILE", "APP_REGION", "MASTER_DB_SECRET_ARN", "DB_SECRET_ARN", "MIGRATION_DB_SECRET_ARN", "APP_DB_ROLE", "MIGRATION_DB_ROLE"] as const;
 const SECRET_VARIABLES = ["MASTER_DB_SECRET_ARN", "DB_SECRET_ARN", "MIGRATION_DB_SECRET_ARN"] as const;
+
+export function secretArnMatches(configuredArn: string, returnedArn: string | undefined): boolean {
+  return returnedArn !== undefined && returnedArn === configuredArn;
+}
 
 function parseSecretArn(arn: string, variable: typeof SECRET_VARIABLES[number]): ParsedSecretArn | undefined {
   if (arn.length > 2048 || arn.split("").some((character) => character.trim() === "")) return undefined;
@@ -126,7 +132,12 @@ export async function writeProvisionSecret(
   if (sameSecretIdentity(arn, configured.masterArn) || (arn !== configured.appArn && arn !== configured.migrationArn)) {
     throw new ProvisionRolesError("secret write guard");
   }
-  await writer(arn, value);
+  const result = await writer(arn, value);
+  // A void result preserves the legacy injected writer contract. Runtime AWS responses always provide identity.
+  const returnedArn = result === undefined ? arn : result.arn;
+  if (!secretArnMatches(arn, returnedArn)) {
+    throw new ProvisionRolesError("secret write", "failed; a rerun with rotation is required");
+  }
 }
 
 const ident = (value: string) => `"${value.replaceAll('"', '""')}"`;
@@ -135,12 +146,13 @@ const literal = (value: string) => `'${value.replaceAll("'", "''")}'`;
 function awsFunctions(region: string) {
   const client = new SecretsManagerClient({ region, maxAttempts: 2 });
   return {
-    fetch: async (arn: string): Promise<string | undefined> => {
+    fetch: async (arn: string): Promise<ProvisionSecretFetchResult> => {
       const out = await client.send(new GetSecretValueCommand({ SecretId: arn }), { abortSignal: AbortSignal.timeout(TIMEOUT_MS) });
-      return out.SecretString;
+      return { arn: out.ARN, secretString: out.SecretString };
     },
-    put: async (arn: string, value: string): Promise<void> => {
-      await client.send(new PutSecretValueCommand({ SecretId: arn, SecretString: value }), { abortSignal: AbortSignal.timeout(TIMEOUT_MS) });
+    put: async (arn: string, value: string): Promise<ProvisionSecretWriteResult> => {
+      const out = await client.send(new PutSecretValueCommand({ SecretId: arn, SecretString: value }), { abortSignal: AbortSignal.timeout(TIMEOUT_MS) });
+      return { arn: out.ARN };
     },
   };
 }
@@ -187,9 +199,21 @@ export async function provisionRoles(options: ProvisionRolesOptions): Promise<vo
   const aws = options.fetchSecret === undefined || options.putSecret === undefined ? awsFunctions(config.region) : undefined;
   const fetch = options.fetchSecret ?? aws!.fetch;
   const put = options.putSecret ?? aws!.put;
-  let raw: string | undefined;
-  try { raw = await fetch(config.masterArn); } catch { throw new ProvisionRolesError("master secret"); }
-  const bootstrap = parseCredentials(raw);
+  let fetched: string | undefined;
+  try {
+    const result = await fetch(config.masterArn);
+    if (typeof result === "string" || result === undefined) {
+      // Preserve existing string callbacks while treating the configured request as their identity.
+      fetched = result;
+    } else {
+      if (!secretArnMatches(config.masterArn, result.arn)) throw new ProvisionRolesError("master secret");
+      fetched = result.secretString;
+    }
+  } catch (error) {
+    if (error instanceof ProvisionRolesError && error.step === "master secret") throw error;
+    throw new ProvisionRolesError("master secret");
+  }
+  const bootstrap = parseCredentials(fetched);
   if (bootstrap.username === config.appRole || bootstrap.username === config.migrationRole) throw new ProvisionRolesError("role names", "target role matches bootstrap user");
   const client = await connect(config, bootstrap);
   const created = new Set<string>();
