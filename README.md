@@ -127,8 +127,10 @@ The migration container command is `node src/migration.ts`; the application star
 
 ## State and secret handling
 
-- Terraform state contains infrastructure details. Never commit state files (`*.tfstate`, plan files, or variable files containing sensitive values).
-- Use a secured remote backend with encryption, access control and locking for shared or production environments.
+- Terraform state is stored in a separate S3 bucket and key for each environment, encrypted with the bootstrap KMS key and protected by native lock files. Never share keys or use workspaces; follow [runbook section 16](infra/terraform/RUNBOOK.md#16-terraform-remote-state).
+- Apply the separate bootstrap with local state first, protect that small state file, then create a local real backend configuration from its outputs and initialize the main root. Never commit the real backend file.
+- S3 versioning provides state history and recovery. Restore the required earlier object version, then require a reviewed plan with no unexpected change; see [runbook section 16](infra/terraform/RUNBOOK.md#16-terraform-remote-state).
+- State reveals resource details and ARNs. Restrict read access to authorized infrastructure operators; no secret values belong in state.
 - RDS manages the master credential in Secrets Manager. Terraform exposes only its ARN. Application and migration secret values are written by the role provisioning run and are not stored as Terraform values.
 - Operators do not read or copy secret values. Keep logs, plan artifacts, and audit records free of credentials.
 

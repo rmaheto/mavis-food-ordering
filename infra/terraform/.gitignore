@@ -1,0 +1,19 @@
+# Terraform state and backups
+*.tfstate
+*.tfstate.*
+
+# Terraform working data
+.terraform/
+
+# Saved plans
+*.tfplan
+*.plan
+
+# Local backend and variable files
+backend.hcl
+backend.*.hcl
+*.tfvars
+*.tfvars.json
+
+# Keep examples available for review
+!*.example
