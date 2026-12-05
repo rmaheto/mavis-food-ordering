@@ -2,9 +2,9 @@
 
 A lightweight, mobile-friendly ordering and order-management website for a small food business in London.
 
-This repository currently contains the **deployment foundation**: Terraform under `infra/terraform/` that provisions the environment on which the application runs. It also contains the initial **core data model** as plain PostgreSQL SQL migrations with standalone database tests (see below). The application itself, and its container image, are not part of this change.
+This repository contains the application and its deployment foundation. Terraform under `infra/terraform/` provisions AWS App Runner, private Amazon RDS for PostgreSQL, image storage and delivery, private network connectivity, and deliberate one-off ECS runs for database role provisioning and migrations. The initial core data model is documented below.
 
-> **Proposal status.** The approved architecture (A17) requires a single HTTPS application, a managed relational database with automated backups, a separate image store with caching, and configuration/secrets supplied through the environment. It does not choose a provider or region. AWS, `eu-west-2` (London), App Runner, RDS for PostgreSQL, S3, CloudFront and Terraform are **proposals** that need review (including data residency, cost, backup retention and availability expectations) before anything is deployed.
+> **Deployment status.** The approved architecture uses AWS in `eu-west-2` by default, App Runner, RDS for PostgreSQL 16, S3, CloudFront, ECS Fargate, and Terraform. Review residency, cost, backup retention, capacity, and availability settings for the target environment before applying infrastructure. Use the staged workflow and approval controls in the [provisioning and rollback runbook](infra/terraform/RUNBOOK.md).
 
 ## Core data model (database schema)
 
@@ -53,99 +53,89 @@ The test script prints a notice on success and raises an error on the first fail
 
 | Concern | Implementation |
 | --- | --- |
-| Application hosting and HTTPS | One AWS App Runner service running a caller-supplied container image. The managed `*.awsapprunner.com` endpoint is HTTPS. |
-| Database | Amazon RDS for PostgreSQL in private subnets, encrypted, not publicly accessible, automated backups enabled (`db_backup_retention_days`, default 7). |
-| Database access | An App Runner VPC connector places outbound traffic in the VPC. The database security group only accepts PostgreSQL traffic from the application security group. |
-| Database credentials | RDS-managed master credentials stored in AWS Secrets Manager. They are not injected into the service and never appear in source code. The service receives only the secret's ARN (`DB_SECRET_ARN`); the application reads the secret from Secrets Manager at runtime (see below). |
-| Image storage | A private S3 bucket (all public access blocked, encrypted, versioned), separate from the application. |
-| Image delivery and caching | CloudFront distribution with an origin access control and the managed `CachingOptimized` cache policy. Viewers are redirected to HTTPS. |
-| Application permissions | An App Runner instance role limited to object operations on the image bucket and `GetSecretValue` on the database secret (and any extra secrets you list). |
-
-Out of scope: application features, building the container image, payments, native apps, custom domains and DNS or certificates for custom domains.
+| Application hosting and HTTPS | One AWS App Runner service running the caller-supplied Node.js and TypeScript image. The managed endpoint uses HTTPS. |
+| Database | Amazon RDS for PostgreSQL 16 in private subnets, encrypted, not publicly accessible, with automated backups. |
+| Database access | App Runner uses a VPC connector. The database security group accepts PostgreSQL traffic only from the application and one-off execution security groups. |
+| Database credentials | RDS manages the master credential and its Secrets Manager secret. A separate provisioning run creates application and migration roles and their secrets. App Runner reads only the application secret at runtime; the migration run reads only the migration secret. |
+| Database transport | The application and one-off runs use `DB_CA_FILE` and TLS with server certificate verification. RDS forces SSL through its parameter group. |
+| Private connectivity | Four private interface endpoints provide Secrets Manager, ECR API, ECR registry, and CloudWatch Logs connectivity. An S3 gateway endpoint serves the private route table. |
+| Image storage and delivery | Private, encrypted, versioned S3 storage and CloudFront image delivery with origin access control. |
+| Application permissions | The App Runner instance role reads the application database secret and approved `app_secret_arns`; explicit denials protect the master and migration secrets. |
+| Deliberate database operations | ECS Fargate one-off runs provision roles and apply migrations inside the VPC, outside the App Runner service. |
 
 ## Prerequisites
 
-- Terraform `>= 1.5` and AWS credentials available to Terraform through the standard AWS environment/profile mechanisms (do not commit credentials).
-- A container image already available in a registry App Runner supports: Amazon ECR (private) or ECR Public. The image must listen on `app_port` and read the environment values below.
-- An application that works with PostgreSQL and the S3/CloudFront image workflow.
-
-### Unmet deployment prerequisite: runtime database-secret retrieval
-
-This repository contains no application code, so nothing here reads `DB_SECRET_ARN`. Before deployment, the **application** must implement runtime retrieval of the secret named by `DB_SECRET_ARN` and use it to connect to PostgreSQL. This belongs to the application work and is not delivered by this change. Until it exists, the service cannot authenticate to the database.
-
-The application must also have a network path to AWS Secrets Manager. The service's outbound traffic goes through the VPC connector and the private subnets have no internet route (only an S3 gateway endpoint is provisioned), so a NAT gateway or a Secrets Manager VPC interface endpoint will be needed. Neither is provisioned here; adding one is separate infrastructure work.
+- Terraform `>= 1.5` and AWS credentials available to Terraform through the standard AWS environment or profile mechanisms. Never commit credentials.
+- A reviewed Terraform backend, protected state and locking for shared use, an approved region, and non-secret environment values.
+- An application image available in ECR or ECR Public. The image listens on `app_port`, supports the runtime configuration below, includes the RDS CA bundle at `db_ca_file`, and passes the `/ready` health check.
+- Permissions for Terraform plan and apply, pushing the one-off image, starting deliberate ECS runs, and inspecting run status and logs. Operators do not read secret values.
+- A second-person review and approval of every plan before apply.
 
 ## Inputs
 
-All inputs are non-secret. See `infra/terraform/variables.tf` for defaults and descriptions.
+All Terraform inputs are non-secret. See `infra/terraform/variables.tf` for defaults and descriptions.
 
 | Variable | Purpose |
 | --- | --- |
-| `aws_region` | AWS region (default `eu-west-2`). |
-| `project_name`, `environment` | Naming and tagging. |
-| `app_image_identifier` | **Required.** Full image reference, including tag. |
-| `app_image_repository_type` | `ECR` (private) or `ECR_PUBLIC`. |
-| `app_port`, `app_cpu`, `app_memory`, `health_check_path` | Service sizing and health check. |
-| `app_min_instances`, `app_max_instances` | Auto scaling bounds. |
-| `app_environment` | Extra non-secret environment variables for the application. |
-| `app_secret_arns` | Map of environment variable name to the full ARN (no suffix) of an existing Secrets Manager secret, for application secrets such as a session key. Create these secrets outside Terraform so values stay out of state and code. |
+| `aws_region` | AWS region; default `eu-west-2`. |
+| `project_name`, `environment` | Resource naming and tags. |
+| `app_image_identifier` | Required full image reference including tag. |
+| `app_image_repository_type` | `ECR` or `ECR_PUBLIC`. |
+| `enable_app_runner` | Defaults to false; enable the service only after roles and migrations succeed. |
+| `app_port`, `app_cpu`, `app_memory`, `app_min_instances`, `app_max_instances`, `health_check_path` | App Runner port, sizing, scaling and health check settings. |
+| `app_environment` | Additional non-secret application environment values. Never put secrets here. |
+| `app_secret_arns` | Map of application environment variable names to existing Secrets Manager ARNs. Values remain in Secrets Manager. |
+| `db_ca_file`, `db_ca_cert_identifier`, `db_parameter_group_family` | CA bundle path and RDS PostgreSQL TLS settings. |
+| `app_db_role`, `migration_db_role` | Database role names created by the role provisioning run. |
 | `vpc_cidr` | VPC range. |
-| `db_name`, `db_username`, `db_engine_version`, `db_instance_class`, `db_allocated_storage` | Database settings. |
-| `db_backup_retention_days`, `db_multi_az`, `db_deletion_protection`, `db_skip_final_snapshot` | Backup and resilience settings. |
+| `db_name`, `db_username`, `db_engine_version`, `db_instance_class`, `db_allocated_storage` | Database name, bootstrap username, engine version and capacity. The bootstrap password is managed by RDS. |
+| `db_backup_retention_days`, `db_multi_az`, `db_deletion_protection`, `db_skip_final_snapshot` | Backup and resilience controls. Deletion protection defaults to enabled and final snapshots are retained by default. |
 
 ## Environment provided to the application
 
-Set by Terraform at runtime (these override same-named keys in `app_environment`):
+Terraform provides these runtime values. The application reads secret values using its instance role; it does not receive a database password in the environment.
 
-- `DB_HOST`, `DB_PORT`, `DB_NAME` (plain environment values)
-- `DB_SECRET_ARN` (plain environment value: the full ARN of the RDS-managed Secrets Manager secret)
-- `IMAGE_BUCKET`, `IMAGE_BASE_URL` (S3 bucket name and CloudFront URL), `APP_REGION`
-- Anything listed in `app_secret_arns`, injected as App Runner runtime secrets (full secret ARN)
+- `DB_HOST`, `DB_PORT`, `DB_NAME`, and `APP_REGION` are non-secret configuration.
+- `DB_SECRET_ARN` is the application database secret ARN, not the RDS master secret ARN.
+- `DB_CA_FILE` identifies the RDS CA bundle path, default `/etc/ssl/rds/global-bundle.pem`.
+- `IMAGE_BUCKET` and `IMAGE_BASE_URL` identify the private image bucket and CloudFront URL.
+- `app_secret_arns` entries are injected as App Runner runtime secrets using their configured ARNs.
 
-`DB_USERNAME` and `DB_PASSWORD` are **not** provided. App Runner runtime secrets accept only a full secret ARN or a Parameter Store parameter, so JSON keys of the RDS-managed secret cannot be selected there.
+The application instance role retrieves the application credential from Secrets Manager at runtime and connects to PostgreSQL using TLS with CA verification. The role has no permission to read the master or migration secret. The separate migration run uses `MIGRATION_DB_SECRET_ARN` and its dedicated task role. The role provisioning run alone reads the RDS managed master credential and writes the application and migration credentials. No human handles a database password.
 
-### Database credential flow
+## Terraform and staged deployment
 
-1. RDS creates and manages the master credentials in Secrets Manager, stored as JSON containing `username` and `password`.
-2. Terraform passes the secret's ARN to the application as the plain environment variable `DB_SECRET_ARN`.
-3. At runtime the application calls Secrets Manager `GetSecretValue` for `DB_SECRET_ARN` using the App Runner instance role, which is permitted that action only on the database secret and the ARNs in `app_secret_arns`.
-4. The application parses the JSON, reads `username` and `password`, and connects to PostgreSQL at `DB_HOST`:`DB_PORT`, database `DB_NAME`.
+Use the complete [provisioning and rollback runbook](infra/terraform/RUNBOOK.md) for plan review, image publishing, ECS JSON input examples, verification, failure recovery and rollback. The workflow is deliberately staged:
 
-Because the application retrieves the secret itself, it can obtain rotated credentials; App Runner resolves injected secrets only at deployment, so injection would not follow rotation. Handling rotation (refreshing the secret and reconnecting) is application behavior.
+1. Initialize, format-check, validate and plan from `infra/terraform`. Set `enable_app_runner` to false in the variables file. Have a second person review the plan for database replacements, secret value resources, IAM scope, endpoints and security groups. Apply only the approved plan.
+2. Build and push the role provisioning and migration image to the `task_repository_url` output using a unique immutable tag. Set `app_image_identifier` to the reviewed image reference.
+3. Start the role provisioning Fargate run in the private subnets using `role_provisioning_task_definition_arn`, `task_cluster_name` and `task_security_group_id`. Wait for completion and verify its exit code and logs without reading secret values.
+4. Start the migration run using `migration_task_definition_arn` and the same private network outputs. Confirm migration completion before proceeding.
+5. Set `enable_app_runner` to true in the variables file. Review the new plan independently, confirm its App Runner service and VPC connector changes, and apply only after approval.
 
-The database uses TLS-capable PostgreSQL; the application should connect with TLS.
-
-## Terraform workflow
-
-```sh
-cd infra/terraform
-terraform init
-terraform fmt -check
-terraform validate
-terraform plan -var 'app_image_identifier=public.ecr.aws/example/app:1.0.0' -var 'app_image_repository_type=ECR_PUBLIC' -out tfplan
-# review the plan, then:
-terraform apply tfplan
-terraform output
-```
-
-Review the plan for: one App Runner service, a private database with backups enabled, a private bucket with the CloudFront distribution, narrowly scoped IAM, and no hard-coded secrets.
+The migration container command is `node src/migration.ts`; the application starts with the Dockerfile command. Migration reruns validate checksums and apply pending migrations only. Applied migrations are not rolled back by Terraform. Use immutable image tags and reviewed plans for subsequent releases as well.
 
 ## Outputs
 
-- `service_url` – HTTPS URL of the application.
-- `image_delivery_url` – HTTPS CloudFront URL for images.
-- `image_bucket_name`, `database_endpoint`, `database_port`, `database_name`, `database_secret_arn`, `app_instance_role_arn`, `vpc_id` – non-secret configuration references. The database password is never output.
+- `service_url` is the HTTPS service URL when App Runner is enabled, otherwise null.
+- `image_delivery_url` and `image_bucket_name` identify image delivery resources.
+- `database_endpoint`, `database_port`, `database_name`, and `vpc_id` are non-secret connection and network references.
+- `database_secret_arn` identifies the RDS managed master secret. Do not retrieve its value; only the provisioning task role may read it.
+- `app_database_secret_arn` and `migration_database_secret_arn` identify the dedicated role credentials.
+- `app_instance_role_arn` identifies the App Runner instance role.
+- `task_repository_url`, `task_cluster_name`, `role_provisioning_task_definition_arn`, `migration_task_definition_arn`, `private_subnet_ids`, and `task_security_group_id` support deliberate one-off runs.
 
 ## State and secret handling
 
-- Terraform state can contain sensitive values and infrastructure detail. **Never commit state files** (`*.tfstate`, `tfplan`) or `*.tfvars` containing sensitive values.
-- For shared or production use, configure a secured remote backend (for example an encrypted, access-controlled S3 bucket with locking) before applying.
-- Database master credentials are managed by RDS in Secrets Manager. Application secrets are referenced by ARN only.
-- The database secret is not configured with a customer-managed KMS key in this configuration, so no `kms:Decrypt` permission is granted. If a customer-managed key is later used for the secret, grant `kms:Decrypt` on that key only.
+- Terraform state contains infrastructure details. Never commit state files (`*.tfstate`, plan files, or variable files containing sensitive values).
+- Use a secured remote backend with encryption, access control and locking for shared or production environments.
+- RDS manages the master credential in Secrets Manager. Terraform exposes only its ARN. Application and migration secret values are written by the role provisioning run and are not stored as Terraform values.
+- Operators do not read or copy secret values. Keep logs, plan artifacts, and audit records free of credentials.
 
-## Operational notes and risks
+## Operations and safeguards
 
-- The application must implement runtime retrieval of the secret named by `DB_SECRET_ARN` and connect to PostgreSQL with it; this is an unmet deployment prerequisite that belongs to the application work (see Prerequisites).
-- The VPC connector routes all of the service's outbound traffic through the VPC. The private subnets have no internet route; an S3 gateway endpoint is included. Reaching Secrets Manager at runtime, or any other outbound internet access, needs a NAT gateway or suitable VPC endpoints and routes (extra cost) after reviewing needs.
-- Costs, capacity, backup retention, recovery objectives and availability (e.g. `db_multi_az`) are unspecified and need confirmation before deployment.
-- Data retention and privacy requirements (e.g. UK GDPR) need to be confirmed separately.
+The database uses `prevent_destroy` and RDS deletion protection. Secret resources have a seven day recovery window. Neither safeguard replaces backup and recovery planning. Applied migrations and committed credential rotations are not reversible; follow the runbook to recover safely. Do not disable safeguards or destroy resources without a separately approved recovery plan.
+
+The VPC connector routes App Runner outbound traffic through private subnets. Check the Secrets Manager, ECR API, ECR registry and CloudWatch Logs interface endpoints and the S3 gateway endpoint before diagnosing connectivity. The `/ready` endpoint confirms a database response, while `/` is a liveness response. Cost, capacity, backup retention, recovery objectives, and availability settings such as `db_multi_az` require environment-specific review.
+
+Data retention and privacy requirements (e.g. UK GDPR) need to be confirmed separately.
