@@ -7,7 +7,7 @@ import type { Client as PgClient } from "pg";
 import { LEDGER_TABLE } from "./schema-readiness.ts";
 import { provisionRoles, ProvisionRolesError, writeProvisionSecret } from "./provision-roles.ts";
 
-const MASTER_ARN = "arn:aws:secretsmanager:eu-west-1:123456789012:secret:master-db";
+const MASTER_ARN = "arn:aws:secretsmanager:eu-west-1:123456789012:secret:rds!db-550e8400-e29b-41d4-a716-446655440000-a1b2c3";
 const APP_ARN = "arn:aws:secretsmanager:eu-west-1:123456789012:secret:app-db";
 const MIGRATION_ARN = "arn:aws:secretsmanager:eu-west-1:123456789012:secret:migration-db";
 const sourceEnv = process.env;
@@ -114,7 +114,8 @@ async function assertRejectedBeforeCalls(env: NodeJS.ProcessEnv, named?: string)
       putSecret: async (arn) => { writerCalls.push(arn); },
     }),
     (error: unknown) => error instanceof ProvisionRolesError && error.step === "configuration" &&
-      (named === undefined || error.message.includes(named)) && !error.message.includes(MASTER_ARN),
+      (named === undefined || error.message.includes(named)) && !error.message.includes(MASTER_ARN) &&
+      !error.message.includes(APP_ARN) && !error.message.includes(MIGRATION_ARN),
   );
   assert.deepEqual(fetchCalls, []);
   assert.deepEqual(writerCalls, []);
@@ -157,6 +158,24 @@ test("unsafe secret settings are rejected before retrieval or writes", async () 
     env[variable] = env[variable]?.replace(/secret:[^:]+$/, "secret:rds!managed-db");
     await assertRejectedBeforeCalls(env, variable);
   }
+});
+
+test("a valid managed master ARN passes settings and is fetched as the sole destination", async () => {
+  const fetchCalls: string[] = [];
+  const writerCalls: string[] = [];
+  await assert.rejects(
+    provisionRoles({
+      env: { ...invalidEnv(), DB_HOST: "127.0.0.1", DB_PORT: "1", DB_CA_FILE: "/dev/null" },
+      fetchSecret: async (arn) => {
+        fetchCalls.push(arn);
+        return JSON.stringify({ username: "bootstrap_user", password: "bootstrap-value" });
+      },
+      putSecret: async (arn) => { writerCalls.push(arn); },
+    }),
+    (error: unknown) => error instanceof ProvisionRolesError && error.step === "database connection",
+  );
+  assert.deepEqual(fetchCalls, [MASTER_ARN]);
+  assert.deepEqual(writerCalls, []);
 });
 
 test("secret writer guard permits only the configured application and migration identifiers", async () => {
