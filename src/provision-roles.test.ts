@@ -5,8 +5,11 @@ import { readFileSync } from "node:fs";
 import pg from "pg";
 import type { Client as PgClient } from "pg";
 import { LEDGER_TABLE } from "./schema-readiness.ts";
-import { provisionRoles, ProvisionRolesError } from "./provision-roles.ts";
+import { provisionRoles, ProvisionRolesError, writeProvisionSecret } from "./provision-roles.ts";
 
+const MASTER_ARN = "arn:aws:secretsmanager:eu-west-1:123456789012:secret:master-db";
+const APP_ARN = "arn:aws:secretsmanager:eu-west-1:123456789012:secret:app-db";
+const MIGRATION_ARN = "arn:aws:secretsmanager:eu-west-1:123456789012:secret:migration-db";
 const sourceEnv = process.env;
 const live = ["HOST", "DATABASE", "USER", "PASSWORD", "CA"].every((suffix) => {
   const value = sourceEnv[`ACP_TEST_PG${suffix}`];
@@ -29,7 +32,8 @@ async function connect(database: string, username = value("USER"), password = va
 interface Fixture {
   readonly database: string; readonly bootstrap: string; readonly bootstrapPassword: string;
   readonly app: string; readonly migration: string; readonly secrets: Map<string, string>;
-  readonly logs: string[]; readonly openAs: (role: string, password: string) => Promise<PgClient>;
+  readonly fetchCalls: string[]; readonly writerCalls: string[]; readonly logs: string[];
+  readonly openAs: (role: string, password: string) => Promise<PgClient>;
   readonly run: (extra?: NodeJS.ProcessEnv, writer?: (arn: string, data: string) => Promise<void>) => Promise<void>;
 }
 async function withFixture(
@@ -44,6 +48,8 @@ async function withFixture(
   const admin = await connect(value("DATABASE"));
   const opened: PgClient[] = [];
   const secrets = new Map<string, string>();
+  const fetchCalls: string[] = [];
+  const writerCalls: string[] = [];
   const logs: string[] = [];
   const oldLog = console.log;
   try {
@@ -52,8 +58,8 @@ async function withFixture(
     if (setup) await setup(admin, database);
     const environment: NodeJS.ProcessEnv = {
       DB_HOST: value("HOST"), DB_PORT: sourceEnv["ACP_TEST_PGPORT"] ?? "5432", DB_NAME: database,
-      DB_CA_FILE: value("CA"), APP_REGION: "eu-west-1", MASTER_DB_SECRET_ARN: "master-secret",
-      DB_SECRET_ARN: "app-secret", MIGRATION_DB_SECRET_ARN: "migration-secret",
+      DB_CA_FILE: value("CA"), APP_REGION: "eu-west-1", MASTER_DB_SECRET_ARN: MASTER_ARN,
+      DB_SECRET_ARN: APP_ARN, MIGRATION_DB_SECRET_ARN: MIGRATION_ARN,
       APP_DB_ROLE: app, MIGRATION_DB_ROLE: migration,
     };
     const openAs = async (role: string, password: string) => {
@@ -64,12 +70,19 @@ async function withFixture(
     const execute = async (extra: NodeJS.ProcessEnv = {}, writer?: (arn: string, data: string) => Promise<void>) => {
       await provisionRoles({
         env: { ...environment, ...extra },
-        fetchSecret: async () => JSON.stringify({ username: bootstrap, password: bootstrapPassword }),
-        putSecret: writer ?? (async (arn, data) => { secrets.set(arn, data); }),
+        fetchSecret: async (arn) => {
+          fetchCalls.push(arn);
+          return JSON.stringify({ username: bootstrap, password: bootstrapPassword });
+        },
+        putSecret: async (arn, data) => {
+          writerCalls.push(arn);
+          if (writer) await writer(arn, data);
+          else secrets.set(arn, data);
+        },
       });
     };
     console.log = (...args: unknown[]) => { logs.push(args.map(String).join(" ")); };
-    await run({ database, bootstrap, bootstrapPassword, app, migration, secrets, logs, openAs, run: execute });
+    await run({ database, bootstrap, bootstrapPassword, app, migration, secrets, fetchCalls, writerCalls, logs, openAs, run: execute });
   } finally {
     console.log = oldLog;
     for (const client of opened) await client.end().catch(() => {});
@@ -86,6 +99,80 @@ function credentials(raw: string | undefined) {
   return JSON.parse(raw) as { username: string; password: string };
 }
 
+const invalidEnv = (): NodeJS.ProcessEnv => ({
+  DB_HOST: "db.example.test", DB_PORT: "5432", DB_NAME: "database", DB_CA_FILE: "/missing/ca",
+  APP_REGION: "eu-west-1", MASTER_DB_SECRET_ARN: MASTER_ARN, DB_SECRET_ARN: APP_ARN,
+  MIGRATION_DB_SECRET_ARN: MIGRATION_ARN, APP_DB_ROLE: "app_role", MIGRATION_DB_ROLE: "migration_role",
+});
+async function assertRejectedBeforeCalls(env: NodeJS.ProcessEnv, named?: string): Promise<void> {
+  const fetchCalls: string[] = [];
+  const writerCalls: string[] = [];
+  await assert.rejects(
+    provisionRoles({
+      env,
+      fetchSecret: async (arn) => { fetchCalls.push(arn); return undefined; },
+      putSecret: async (arn) => { writerCalls.push(arn); },
+    }),
+    (error: unknown) => error instanceof ProvisionRolesError && error.step === "configuration" &&
+      (named === undefined || error.message.includes(named)) && !error.message.includes(MASTER_ARN),
+  );
+  assert.deepEqual(fetchCalls, []);
+  assert.deepEqual(writerCalls, []);
+}
+
+test("unsafe secret settings are rejected before retrieval or writes", async () => {
+  for (const variable of ["MASTER_DB_SECRET_ARN", "DB_SECRET_ARN", "MIGRATION_DB_SECRET_ARN"]) {
+    const missing = invalidEnv();
+    delete missing[variable];
+    await assertRejectedBeforeCalls(missing, variable);
+    await assertRejectedBeforeCalls({ ...invalidEnv(), [variable]: "not-an-arn" }, variable);
+  }
+  const pairs: Array<[string, string]> = [
+    ["MASTER_DB_SECRET_ARN", "DB_SECRET_ARN"],
+    ["MASTER_DB_SECRET_ARN", "MIGRATION_DB_SECRET_ARN"],
+    ["DB_SECRET_ARN", "MIGRATION_DB_SECRET_ARN"],
+  ];
+  for (const [left, right] of pairs) {
+    const env = invalidEnv();
+    env[right] = env[left];
+    await assertRejectedBeforeCalls(env, left);
+  }
+  const fullShort = invalidEnv();
+  fullShort["MASTER_DB_SECRET_ARN"] = `${APP_ARN}-abc123`;
+  fullShort["DB_SECRET_ARN"] = APP_ARN;
+  await assertRejectedBeforeCalls(fullShort, "MASTER_DB_SECRET_ARN");
+
+  const otherAccount = invalidEnv();
+  otherAccount["MASTER_DB_SECRET_ARN"] = MASTER_ARN.replace("123456789012", "210987654321");
+  await assertRejectedBeforeCalls(otherAccount, "MASTER_DB_SECRET_ARN");
+  const otherRegion = invalidEnv();
+  otherRegion["MASTER_DB_SECRET_ARN"] = MASTER_ARN.replace("eu-west-1", "us-east-1");
+  await assertRejectedBeforeCalls(otherRegion, "MASTER_DB_SECRET_ARN");
+  const wrongAppRegion = invalidEnv();
+  wrongAppRegion["APP_REGION"] = "us-east-1";
+  await assertRejectedBeforeCalls(wrongAppRegion, "APP_REGION");
+
+  for (const variable of ["DB_SECRET_ARN", "MIGRATION_DB_SECRET_ARN"]) {
+    const env = invalidEnv();
+    env[variable] = env[variable]?.replace(/secret:[^:]+$/, "secret:rds!managed-db");
+    await assertRejectedBeforeCalls(env, variable);
+  }
+});
+
+test("secret writer guard permits only the configured application and migration identifiers", async () => {
+  const configured = { masterArn: MASTER_ARN, appArn: APP_ARN, migrationArn: MIGRATION_ARN };
+  const calls: string[] = [];
+  const writer = async (arn: string) => { calls.push(arn); };
+  await assert.rejects(writeProvisionSecret(MASTER_ARN, "value", configured, writer),
+    (error: unknown) => error instanceof ProvisionRolesError && error.step === "secret write guard");
+  await assert.rejects(writeProvisionSecret("arn:aws:secretsmanager:eu-west-1:123456789012:secret:unrelated-db", "value", configured, writer),
+    (error: unknown) => error instanceof ProvisionRolesError && error.step === "secret write guard");
+  assert.deepEqual(calls, []);
+  await writeProvisionSecret(APP_ARN, "value", configured, writer);
+  await writeProvisionSecret(MIGRATION_ARN, "value", configured, writer);
+  assert.deepEqual(calls, [APP_ARN, MIGRATION_ARN]);
+});
+
 test("role names are checked before secret retrieval", async () => {
   const env = { APP_DB_ROLE: "same", MIGRATION_DB_ROLE: "same" } as NodeJS.ProcessEnv;
   await assert.rejects(
@@ -97,8 +184,10 @@ test("role names are checked before secret retrieval", async () => {
 test("integration: least-privilege logins, ledger access and safe logs", { skip: !live }, async () => {
   await withFixture(async (f) => {
     await f.run();
-    const appCred = credentials(f.secrets.get("app-secret"));
-    const migrationCred = credentials(f.secrets.get("migration-secret"));
+    assert.deepEqual(f.fetchCalls, [MASTER_ARN]);
+    assert.deepEqual(f.writerCalls, [APP_ARN, MIGRATION_ARN]);
+    const appCred = credentials(f.secrets.get(APP_ARN));
+    const migrationCred = credentials(f.secrets.get(MIGRATION_ARN));
     const app = await f.openAs(f.app, appCred.password);
     const migration = await f.openAs(f.migration, migrationCred.password);
     await migration.query("CREATE TABLE provisioned_data (value integer)");
@@ -196,11 +285,11 @@ test("integration: rerun preserves roles and secrets, rotation invalidates old p
     const first = new Map(f.secrets);
     await f.run();
     assert.deepEqual(f.secrets, first);
-    const oldApp = credentials(first.get("app-secret"));
-    const oldMigration = credentials(first.get("migration-secret"));
+    const oldApp = credentials(first.get(APP_ARN));
+    const oldMigration = credentials(first.get(MIGRATION_ARN));
     await f.run({ ROTATE_DB_CREDENTIALS: "true" });
-    const newApp = credentials(f.secrets.get("app-secret"));
-    const newMigration = credentials(f.secrets.get("migration-secret"));
+    const newApp = credentials(f.secrets.get(APP_ARN));
+    const newMigration = credentials(f.secrets.get(MIGRATION_ARN));
     assert.notEqual(newApp.password, oldApp.password);
     assert.notEqual(newMigration.password, oldMigration.password);
     await assert.rejects(connect(f.database, f.app, oldApp.password));
