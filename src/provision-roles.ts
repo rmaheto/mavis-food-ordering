@@ -42,9 +42,16 @@ function validateSecretSettings(vars: Map<string, string>): void {
   for (const variable of SECRET_VARIABLES) {
     const arn = vars.get(variable);
     const pattern = variable === "MASTER_DB_SECRET_ARN" ? MASTER_SECRET_ARN : SECRET_ARN;
-    if (arn === undefined || arn.length > 2048 || !pattern.test(arn)) invalid.push(variable);
+    if (arn === undefined || arn.length > 2048 || !pattern.test(arn)) {
+      invalid.push(variable);
+      if (arn !== undefined) {
+        for (const other of SECRET_VARIABLES) {
+          if (other !== variable && vars.get(other) === arn) invalid.push(other);
+        }
+      }
+    }
   }
-  if (invalid.length > 0) throw new ProvisionRolesError("configuration", `invalid ${invalid.join(", ")}`);
+  if (invalid.length > 0) throw new ProvisionRolesError("configuration", `invalid ${[...new Set(invalid)].join(", ")}`);
   const arns = SECRET_VARIABLES.map((variable) => vars.get(variable) as string);
   const normalized = arns.map((arn) => arn.replace(/-[A-Za-z0-9]{6}$/, ""));
   const duplicates: string[] = [];
