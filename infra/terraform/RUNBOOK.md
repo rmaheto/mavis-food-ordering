@@ -40,6 +40,7 @@ Run initialization, formatting check, validation, and plan from `infra/terraform
 - IAM statements have the intended read and write scope, including the explicit master secret mutation denial and app role denials.
 - The four interface endpoints are `secretsmanager`, `ecr.api`, `ecr.dkr`, and `logs`; the S3 gateway endpoint is present.
 - The app group may reach only the database group on TCP 5432 and the endpoint group on TCP 443; the one-off group may reach TCP 5432 and TCP 443 inside the VPC CIDR and TCP 443 to the S3 gateway prefix list. No group allows all protocols or an internet destination.
+- After the stage one apply, list the application security group egress rules and confirm there are exactly two: TCP 5432 to the database group and TCP 443 to the endpoint group, with no allow all rule. Stop if any other rule exists.
 - The VPC and private subnets have no public address assignment or internet route. The App Runner service, connector, and scaling configuration remain absent while disabled.
 - Image, database, backups, TLS CA, secret ARN, and output changes match the approved request. There are no unexplained IAM, network, or database changes.
 
@@ -93,7 +94,7 @@ Use the approved AWS identity and pass operation parameters through the JSON fil
 aws ecs run-task --cli-input-json file://<role-provisioning-input.json>
 ```
 
-Record the returned run identifier without recording sensitive data. Wait until ECS reports the run stopped, then inspect its container exit code and the `/mavis-food-ordering-production/one-off` log group, using the actual project and environment name if different. The expected successful lines include `created role: <role> object: role` for newly created roles, or `validated role: <role> object: role` for existing roles; `applied role: mavis_migrator object: schema_migrations`; grants and membership revocation lines; `updated credentials` and `wrote secret` lines when credentials are created or rotated; and `Role provisioning complete`. Exact lines depend on whether roles already exist. Never copy secret values from output; the program does not log them. A nonzero exit or missing completion line means stop and inspect the redacted failure message and logs before rerunning.
+Record the returned run identifier without recording sensitive data. Wait until ECS reports the run stopped, then inspect its container exit code and the `/mavis-food-ordering-production/one-off` log group, using the actual project and environment name if different. The expected successful lines include <code>created role&#61;&lt;role&gt; object&#61;role</code> for newly created roles, or <code>validated role&#61;&lt;role&gt; object&#61;role</code> for existing roles; <code>applied role&#61;mavis_migrator object&#61;schema_migrations</code>; grants and membership revocation lines; `updated credentials` and `wrote secret` lines when credentials are created or rotated; and `Role provisioning complete`. Exact lines depend on whether roles already exist. Never copy secret values from output; the program does not log them. A nonzero exit or missing completion line means stop and inspect the redacted failure message and logs before rerunning.
 
 ## 9. Verify application and migration roles
 
@@ -156,6 +157,7 @@ Retain the reviewed plan and approval, apply result, non-secret Terraform output
 - [ ] Terraform workspace, backend, region, and variable file reviewed; `enable_app_runner` stage recorded.
 - [ ] Independent plan review confirms no database replacement, secret value resource, or unexpected IAM, endpoint, or security group change.
 - [ ] Stage one apply succeeded with App Runner disabled; database backups and deletion protection are enabled.
+- [ ] After the stage one apply, the application security group egress rules were listed and confirmed to be exactly two: TCP 5432 to the database group and TCP 443 to the endpoint group, with no allow all rule; stop if any other rule exists.
 - [ ] Immutable image is available at `task_repository_url`; its reference is recorded without credentials.
 - [ ] Role provisioning exited zero; both roles and expected grants were verified without reading secrets.
 - [ ] Migration exited zero; ledger and applied migration count were checked.
