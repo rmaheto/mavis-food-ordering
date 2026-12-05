@@ -32,6 +32,12 @@ variable "app_image_repository_type" {
   }
 }
 
+variable "enable_app_runner" {
+  description = "Create the App Runner application after its image and database setup are ready."
+  type        = bool
+  default     = false
+}
+
 variable "app_port" {
   description = "Port the application container listens on."
   type        = number
@@ -39,7 +45,7 @@ variable "app_port" {
 }
 
 variable "app_cpu" {
-  description = "App Runner instance CPU units (for example 1024 = 1 vCPU)."
+  description = "App Runner instance CPU units."
   type        = string
   default     = "1024"
 }
@@ -65,7 +71,37 @@ variable "app_max_instances" {
 variable "health_check_path" {
   description = "HTTP path used for the service health check."
   type        = string
-  default     = "/"
+  default     = "/ready"
+}
+
+variable "db_ca_file" {
+  description = "Path to the RDS CA bundle included in the application image."
+  type        = string
+  default     = "/etc/ssl/rds/global-bundle.pem"
+}
+
+variable "db_ca_cert_identifier" {
+  description = "RDS CA certificate identifier used for database TLS."
+  type        = string
+  default     = "rds-ca-rsa2048-g1"
+}
+
+variable "db_parameter_group_family" {
+  description = "Parameter group family for the PostgreSQL database."
+  type        = string
+  default     = "postgres16"
+}
+
+variable "app_db_role" {
+  description = "Database role name provisioned for the application."
+  type        = string
+  default     = "mavis_app"
+}
+
+variable "migration_db_role" {
+  description = "Database role name provisioned for migrations."
+  type        = string
+  default     = "mavis_migrator"
 }
 
 variable "app_environment" {
@@ -75,7 +111,7 @@ variable "app_environment" {
 }
 
 variable "app_secret_arns" {
-  description = "Map of environment variable name to the ARN of an existing Secrets Manager secret (plain secret ARN, no JSON key suffix). Values are injected at runtime."
+  description = "Map of environment variable name to an existing Secrets Manager ARN."
   type        = map(string)
   default     = {}
 }
@@ -93,13 +129,13 @@ variable "db_name" {
 }
 
 variable "db_username" {
-  description = "Master username for the database. The password is generated and managed by RDS in Secrets Manager."
+  description = "Master username for the database; RDS manages its credential in Secrets Manager."
   type        = string
   default     = "mavis_admin"
 }
 
 variable "db_engine_version" {
-  description = "PostgreSQL engine version (major version, or full version)."
+  description = "PostgreSQL engine version."
   type        = string
   default     = "16"
 }
@@ -117,18 +153,18 @@ variable "db_allocated_storage" {
 }
 
 variable "db_backup_retention_days" {
-  description = "Days to keep automated backups. Must be at least 1 to keep automated backups enabled."
+  description = "Days to keep automated backups."
   type        = number
   default     = 7
 
   validation {
     condition     = var.db_backup_retention_days >= 1 && var.db_backup_retention_days <= 35
-    error_message = "db_backup_retention_days must be between 1 and 35 so automated backups stay enabled."
+    error_message = "db_backup_retention_days must be between 1 and 35."
   }
 }
 
 variable "db_multi_az" {
-  description = "Run the database in multiple availability zones. Availability needs are unspecified; confirm before deployment."
+  description = "Run the database in multiple availability zones."
   type        = bool
   default     = false
 }
