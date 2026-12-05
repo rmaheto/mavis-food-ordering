@@ -116,10 +116,12 @@ export class AdminAuth {
   }
 
   async authenticate(token: string | undefined): Promise<AuthenticatedAdmin | null> {
-    if (!token || token.length > 256) return null;
+    // Use a non-matching digest for absent cookies, so every admin-namespace
+    // request performs the same persisted session lookup before being refused.
+    if (token !== undefined && token.length > 256) return null;
     const rows = await this.#db.queryRows(
       `SELECT u.id, u.email FROM admin_sessions s JOIN admin_users u ON u.id = s.admin_user_id
-       WHERE s.token_hash = $1 AND s.expires_at > $2 AND u.is_active = true`, [digest(token), this.#now()],
+       WHERE s.token_hash = $1 AND s.expires_at > $2 AND u.is_active = true`, [digest(token ?? ""), this.#now()],
     );
     const row = asRecord(rows[0]);
     return row ? { id: String(row.id), email: String(row.email) } : null;
