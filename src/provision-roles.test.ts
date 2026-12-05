@@ -8,8 +8,8 @@ import { LEDGER_TABLE } from "./schema-readiness.ts";
 import { provisionRoles, ProvisionRolesError, writeProvisionSecret } from "./provision-roles.ts";
 
 const MASTER_ARN = "arn:aws:secretsmanager:eu-west-1:123456789012:secret:rds!db-550e8400-e29b-41d4-a716-446655440000-a1b2c3";
-const APP_ARN = "arn:aws:secretsmanager:eu-west-1:123456789012:secret:app-db";
-const MIGRATION_ARN = "arn:aws:secretsmanager:eu-west-1:123456789012:secret:migration-db";
+const APP_ARN = "arn:aws:secretsmanager:eu-west-1:123456789012:secret:app-db-a1b2c3";
+const MIGRATION_ARN = "arn:aws:secretsmanager:eu-west-1:123456789012:secret:migration-db-d4e5f6";
 const sourceEnv = process.env;
 const live = ["HOST", "DATABASE", "USER", "PASSWORD", "CA"].every((suffix) => {
   const value = sourceEnv[`ACP_TEST_PG${suffix}`];
@@ -107,41 +107,70 @@ const invalidEnv = (): NodeJS.ProcessEnv => ({
 async function assertRejectedBeforeCalls(env: NodeJS.ProcessEnv, named?: string): Promise<void> {
   const fetchCalls: string[] = [];
   const writerCalls: string[] = [];
+  let message = "";
   await assert.rejects(
     provisionRoles({
       env,
       fetchSecret: async (arn) => { fetchCalls.push(arn); return undefined; },
       putSecret: async (arn) => { writerCalls.push(arn); },
     }),
-    (error: unknown) => error instanceof ProvisionRolesError && error.step === "configuration" &&
-      (named === undefined || error.message.includes(named)) && !error.message.includes(MASTER_ARN) &&
-      !error.message.includes(APP_ARN) && !error.message.includes(MIGRATION_ARN),
+    (error: unknown) => {
+      if (!(error instanceof ProvisionRolesError) || error.step !== "configuration") return false;
+      message = error.message;
+      return (named === undefined || error.message.includes(named)) &&
+        !["MASTER_DB_SECRET_ARN", "DB_SECRET_ARN", "MIGRATION_DB_SECRET_ARN"].some((key) => {
+          const arn = env[key];
+          return arn !== undefined && arn.length > 0 && error.message.includes(arn);
+        });
+    },
   );
+  assert.ok(message);
   assert.deepEqual(fetchCalls, []);
   assert.deepEqual(writerCalls, []);
 }
 
 test("unsafe secret settings are rejected before retrieval or writes", async () => {
-  for (const variable of ["MASTER_DB_SECRET_ARN", "DB_SECRET_ARN", "MIGRATION_DB_SECRET_ARN"]) {
-    const missing = invalidEnv();
-    delete missing[variable];
-    await assertRejectedBeforeCalls(missing, variable);
-    await assertRejectedBeforeCalls({ ...invalidEnv(), [variable]: "not-an-arn" }, variable);
+  const variables = ["MASTER_DB_SECRET_ARN", "DB_SECRET_ARN", "MIGRATION_DB_SECRET_ARN"] as const;
+  for (const variable of variables) {
+    const malformed = invalidEnv();
+    malformed[variable] = "not-an-arn";
+    await assertRejectedBeforeCalls(malformed, variable);
+    const base = invalidEnv()[variable] as string;
+    for (const whitespace of [" ", "\t", "\n"]) {
+      for (const makeValue of [
+        (arn: string) => `${whitespace}${arn}`,
+        (arn: string) => `${arn}${whitespace}`,
+        (arn: string) => `${arn.slice(0, 12)}${whitespace}${arn.slice(12)}`,
+      ]) {
+        await assertRejectedBeforeCalls({ ...invalidEnv(), [variable]: makeValue(base) }, variable);
+      }
+    }
+    const partial = invalidEnv();
+    partial[variable] = partial[variable]?.replace(/-[A-Za-z0-9]{6}$/, "");
+    await assertRejectedBeforeCalls(partial, variable);
   }
-  const pairs: Array<[string, string]> = [
+  const pairs: Array<[typeof variables[number], typeof variables[number]]> = [
     ["MASTER_DB_SECRET_ARN", "DB_SECRET_ARN"],
     ["MASTER_DB_SECRET_ARN", "MIGRATION_DB_SECRET_ARN"],
     ["DB_SECRET_ARN", "MIGRATION_DB_SECRET_ARN"],
   ];
   for (const [left, right] of pairs) {
-    const env = invalidEnv();
-    env[right] = env[left];
-    await assertRejectedBeforeCalls(env, left);
+    const equal = invalidEnv();
+    const equalArn = "arn:aws:secretsmanager:eu-west-1:123456789012:secret:equal-name-a1b2c3";
+    equal[left] = equalArn;
+    equal[right] = equalArn;
+    await assertRejectedBeforeCalls(equal, `${left}, ${right}`);
+
+    const suffixCollision = invalidEnv();
+    suffixCollision[left] = "arn:aws:secretsmanager:eu-west-1:123456789012:secret:shared-name-abcdef";
+    suffixCollision[right] = "arn:aws:secretsmanager:eu-west-1:123456789012:secret:shared-name-abcdef-ghijkl";
+    await assertRejectedBeforeCalls(suffixCollision, `${left}, ${right}`);
+
+    const differentSuffixes = invalidEnv();
+    differentSuffixes[left] = "arn:aws:secretsmanager:eu-west-1:123456789012:secret:shared-name-abcdef";
+    differentSuffixes[right] = "arn:aws:secretsmanager:eu-west-1:123456789012:secret:shared-name-ghijkl";
+    await assertRejectedBeforeCalls(differentSuffixes, `${left}, ${right}`);
   }
-  const fullShort = invalidEnv();
-  fullShort["MASTER_DB_SECRET_ARN"] = `${APP_ARN}-abc123`;
-  fullShort["DB_SECRET_ARN"] = APP_ARN;
-  await assertRejectedBeforeCalls(fullShort, "MASTER_DB_SECRET_ARN");
 
   const otherAccount = invalidEnv();
   otherAccount["MASTER_DB_SECRET_ARN"] = MASTER_ARN.replace("123456789012", "210987654321");
@@ -149,13 +178,19 @@ test("unsafe secret settings are rejected before retrieval or writes", async () 
   const otherRegion = invalidEnv();
   otherRegion["MASTER_DB_SECRET_ARN"] = MASTER_ARN.replace("eu-west-1", "us-east-1");
   await assertRejectedBeforeCalls(otherRegion, "MASTER_DB_SECRET_ARN");
+  const otherPartition = invalidEnv();
+  otherPartition["MASTER_DB_SECRET_ARN"] = MASTER_ARN.replace("arn:aws:", "arn:aws-cn:");
+  await assertRejectedBeforeCalls(otherPartition, "MASTER_DB_SECRET_ARN");
+  const govPartition = invalidEnv();
+  govPartition["DB_SECRET_ARN"] = APP_ARN.replace("arn:aws:", "arn:aws-us-gov:");
+  await assertRejectedBeforeCalls(govPartition, "DB_SECRET_ARN");
   const wrongAppRegion = invalidEnv();
   wrongAppRegion["APP_REGION"] = "us-east-1";
   await assertRejectedBeforeCalls(wrongAppRegion, "APP_REGION");
 
-  for (const variable of ["DB_SECRET_ARN", "MIGRATION_DB_SECRET_ARN"]) {
+  for (const variable of ["DB_SECRET_ARN", "MIGRATION_DB_SECRET_ARN"] as const) {
     const env = invalidEnv();
-    env[variable] = env[variable]?.replace(/secret:[^:]+$/, "secret:rds!managed-db");
+    env[variable] = env[variable]?.replace(/secret:[^:]+$/, "secret:rds!managed-db-a1b2c3");
     await assertRejectedBeforeCalls(env, variable);
   }
 });
@@ -182,10 +217,11 @@ test("secret writer guard permits only the configured application and migration 
   const configured = { masterArn: MASTER_ARN, appArn: APP_ARN, migrationArn: MIGRATION_ARN };
   const calls: string[] = [];
   const writer = async (arn: string) => { calls.push(arn); };
-  await assert.rejects(writeProvisionSecret(MASTER_ARN, "value", configured, writer),
-    (error: unknown) => error instanceof ProvisionRolesError && error.step === "secret write guard");
-  await assert.rejects(writeProvisionSecret("arn:aws:secretsmanager:eu-west-1:123456789012:secret:unrelated-db", "value", configured, writer),
-    (error: unknown) => error instanceof ProvisionRolesError && error.step === "secret write guard");
+  for (const target of [MASTER_ARN, MASTER_ARN.replace(/-[A-Za-z0-9]{6}$/, ""), `${MASTER_ARN}-abcdef`,
+    "arn:aws:secretsmanager:eu-west-1:123456789012:secret:unrelated-db-a1b2c3"]) {
+    await assert.rejects(writeProvisionSecret(target, "value", configured, writer),
+      (error: unknown) => error instanceof ProvisionRolesError && error.step === "secret write guard");
+  }
   assert.deepEqual(calls, []);
   await writeProvisionSecret(APP_ARN, "value", configured, writer);
   await writeProvisionSecret(MIGRATION_ARN, "value", configured, writer);
