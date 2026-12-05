@@ -28,7 +28,7 @@ export class ConfigError extends Error {
 
 const DNS_LABEL = /^[A-Za-z0-9]([A-Za-z0-9-]{0,61}[A-Za-z0-9])?$/;
 const DB_NAME = /^[A-Za-z_][A-Za-z0-9_$]{0,62}$/;
-const SECRET_ARN =
+export const SECRET_ARN =
   /^arn:aws[a-z-]*:secretsmanager:[a-z0-9-]+:\d{12}:secret:[A-Za-z0-9/_+=.@-]+$/;
 const REGION = /^[a-z]{2}(-[a-z]+)+-\d$/;
 const PORT = /^\d{1,5}$/;

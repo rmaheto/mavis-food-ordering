@@ -5,6 +5,7 @@ import { pathToFileURL } from "node:url";
 import { GetSecretValueCommand, PutSecretValueCommand, SecretsManagerClient } from "@aws-sdk/client-secrets-manager";
 import pg from "pg";
 import type { Client as PgClient } from "pg";
+import { SECRET_ARN } from "./config.ts";
 import { LEDGER_DDL } from "./ledger.ts";
 import { LEDGER_TABLE } from "./schema-readiness.ts";
 
@@ -33,6 +34,42 @@ interface Settings {
 }
 interface Credentials { username: string; password: string }
 const REQUIRED = ["DB_HOST", "DB_PORT", "DB_NAME", "DB_CA_FILE", "APP_REGION", "MASTER_DB_SECRET_ARN", "DB_SECRET_ARN", "MIGRATION_DB_SECRET_ARN", "APP_DB_ROLE", "MIGRATION_DB_ROLE"] as const;
+const SECRET_VARIABLES = ["MASTER_DB_SECRET_ARN", "DB_SECRET_ARN", "MIGRATION_DB_SECRET_ARN"] as const;
+
+function validateSecretSettings(vars: Map<string, string>): void {
+  const invalid: string[] = [];
+  for (const variable of SECRET_VARIABLES) {
+    const arn = vars.get(variable);
+    if (arn === undefined || arn.length > 2048 || !SECRET_ARN.test(arn)) invalid.push(variable);
+  }
+  if (invalid.length > 0) throw new ProvisionRolesError("configuration", `invalid ${invalid.join(", ")}`);
+  const arns = SECRET_VARIABLES.map((variable) => vars.get(variable) as string);
+  const normalized = arns.map((arn) => arn.replace(/-[A-Za-z0-9]{6}$/, ""));
+  const duplicates: string[] = [];
+  for (let left = 0; left < arns.length; left++) {
+    for (let right = left + 1; right < arns.length; right++) {
+      if (arns[left] === arns[right] || normalized[left] === normalized[right]) {
+        duplicates.push(`${SECRET_VARIABLES[left]}, ${SECRET_VARIABLES[right]}`);
+      }
+    }
+  }
+  if (duplicates.length > 0) throw new ProvisionRolesError("configuration", `duplicate ${duplicates.join("; ")}`);
+
+  const parsed = arns.map((arn) => {
+    const fields = arn.split(":");
+    return { region: fields[3] as string, account: fields[4] as string, name: fields.slice(5).join(":").replace(/^secret:/, "") };
+  });
+  const appRegion = vars.get("APP_REGION") as string;
+  const mismatches: string[] = [];
+  if (parsed.some((item) => item.account !== parsed[0]?.account)) mismatches.push("MASTER_DB_SECRET_ARN, DB_SECRET_ARN, MIGRATION_DB_SECRET_ARN");
+  if (parsed.some((item) => item.region !== parsed[0]?.region)) mismatches.push("MASTER_DB_SECRET_ARN, DB_SECRET_ARN, MIGRATION_DB_SECRET_ARN");
+  if (parsed.some((item) => item.region !== appRegion)) mismatches.push("APP_REGION");
+  if (mismatches.length > 0) throw new ProvisionRolesError("configuration", `inconsistent ${[...new Set(mismatches)].join(", ")}`);
+  const managed = [1, 2].filter((index) => parsed[index]?.name.startsWith("rds!"));
+  if (managed.length > 0) {
+    throw new ProvisionRolesError("configuration", `service-managed ${managed.map((index) => SECRET_VARIABLES[index]).join(", ")}`);
+  }
+}
 
 function readSettings(env: Environment): Settings {
   const vars = new Map<string, string>();
@@ -41,6 +78,7 @@ function readSettings(env: Environment): Settings {
     if (value === undefined || value.trim() === "") throw new ProvisionRolesError("configuration", `missing ${name}`);
     vars.set(name, value);
   }
+  validateSecretSettings(vars);
   const port = Number(vars.get("DB_PORT"));
   if (!Number.isInteger(port) || port < 1 || port > 65535) throw new ProvisionRolesError("configuration", "invalid DB_PORT");
   const appRole = vars.get("APP_DB_ROLE") as string;
@@ -58,6 +96,19 @@ function readSettings(env: Environment): Settings {
     appRole, migrationRole, rotate: env["ROTATE_DB_CREDENTIALS"] === "true",
   };
 }
+
+export async function writeProvisionSecret(
+  arn: string,
+  value: string,
+  configured: Pick<Settings, "masterArn" | "appArn" | "migrationArn">,
+  writer: ProvisionSecretWriter,
+): Promise<void> {
+  if (arn === configured.masterArn || (arn !== configured.appArn && arn !== configured.migrationArn)) {
+    throw new ProvisionRolesError("secret write guard");
+  }
+  await writer(arn, value);
+}
+
 const ident = (value: string) => `"${value.replaceAll('"', '""')}"`;
 const literal = (value: string) => `'${value.replaceAll("'", "''")}'`;
 
@@ -173,8 +224,6 @@ export async function provisionRoles(options: ProvisionRolesOptions): Promise<vo
     action = "revoke temporary membership";
     await client.query(`REVOKE ${ident(config.migrationRole)} FROM ${ident(bootstrap.username)}`);
 
-    // Inspect grants on the provisioned roles only. Other memberships held by the bootstrap
-    // principal are outside this operation and must not make provisioning fail.
     const residualMemberships = await client.query(
       "SELECT member_role.rolname AS member, granted_role.rolname AS granted FROM pg_auth_members m JOIN pg_roles member_role ON member_role.oid=m.member JOIN pg_roles granted_role ON granted_role.oid=m.roleid WHERE m.roleid IN (SELECT oid FROM pg_roles WHERE rolname=ANY($1)) AND NOT (m.member=(SELECT oid FROM pg_roles WHERE rolname=$2) AND m.admin_option IS TRUE AND m.set_option IS FALSE AND m.inherit_option IS FALSE) LIMIT 1",
       [[config.appRole, config.migrationRole], bootstrap.username],
@@ -196,7 +245,7 @@ export async function provisionRoles(options: ProvisionRolesOptions): Promise<vo
     committed = true;
     for (const item of writes) {
       try {
-        await put(item.arn, JSON.stringify({ username: item.role, password: item.password }));
+        await writeProvisionSecret(item.arn, JSON.stringify({ username: item.role, password: item.password }), config, put);
         log("wrote secret", item.role, "credential");
       } catch { throw new ProvisionRolesError("secret write", `failed for ${item.role}; a rerun with rotation is required`); }
     }
