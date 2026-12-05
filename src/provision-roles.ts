@@ -173,10 +173,10 @@ export async function provisionRoles(options: ProvisionRolesOptions): Promise<vo
     action = "revoke temporary membership";
     await client.query(`REVOKE ${ident(config.migrationRole)} FROM ${ident(bootstrap.username)}`);
     const residualMemberships = await client.query(
-      "SELECT 1 FROM pg_auth_members WHERE (member=(SELECT oid FROM pg_roles WHERE rolname=$1) OR roleid IN (SELECT oid FROM pg_roles WHERE rolname=ANY($2))) AND (set_option OR inherit_option) LIMIT 1",
+      "SELECT 1 FROM pg_auth_members m WHERE (m.member=(SELECT oid FROM pg_roles WHERE rolname=$1) OR m.roleid IN (SELECT oid FROM pg_roles WHERE rolname=ANY($2))) AND NOT (m.member=(SELECT oid FROM pg_roles WHERE rolname=$1) AND m.roleid IN (SELECT oid FROM pg_roles WHERE rolname=ANY($2)) AND m.admin_option AND NOT m.set_option AND NOT m.inherit_option) LIMIT 1",
       [bootstrap.username, [config.appRole, config.migrationRole]],
     );
-    if (residualMemberships.rowCount !== 0) throw new ProvisionRolesError(action, "usable temporary membership remains");
+    if (residualMemberships.rowCount !== 0) throw new ProvisionRolesError(action, "unexpected residual membership remains");
     log("revoked", bootstrap.username, config.migrationRole);
 
     const writes: Array<{ role: string; arn: string; password: string }> = [];
