@@ -200,6 +200,103 @@ test("a server without TLS is never used in plaintext", async () => {
   }
 });
 
+test("bound statements return rows without changing quote characters", async () => {
+  const value = "Riley's value";
+  const calls: { text: string; values?: readonly unknown[] }[] = [];
+  const db = new Database(base, {
+    fetchSecret: async () => JSON.stringify({ username: "app_user", password: "secret" }),
+    createPool: () => ({
+      query: async (text, values) => {
+        calls.push({ text, values });
+        return { rows: [{ value: values?.[0] }] };
+      },
+      end: async () => {},
+    }),
+  });
+  assert.deepEqual(await db.queryRows("SELECT $1 AS value", [value]), [{ value }]);
+  assert.equal(calls[0]?.text, "SELECT $1 AS value");
+  assert.deepEqual(calls[0]?.values, [value]);
+  await db.close();
+});
+
+test("statement errors do not disclose text or values", async () => {
+  const marker = "PRIVATE_VALUE";
+  const db = new Database(base, {
+    fetchSecret: async () => JSON.stringify({ username: "app_user", password: "secret" }),
+    createPool: () => ({
+      query: async () => {
+        throw new Error(marker);
+      },
+      end: async () => {},
+    }),
+  });
+  await assert.rejects(db.queryRows(`SELECT '${marker}'`, [marker]), (error: unknown) => {
+    assert.ok(error instanceof DatabaseError);
+    assert.equal(error.code, "query_failed");
+    assert.ok(!error.message.includes(marker));
+    return true;
+  });
+  await db.close();
+});
+
+test("transactions commit and release their connection", async () => {
+  const statements: string[] = [];
+  let releases = 0;
+  const db = new Database(base, {
+    fetchSecret: async () => JSON.stringify({ username: "app_user", password: "secret" }),
+    createPool: () => ({
+      query: async () => ({ rows: [] }),
+      connect: async () => ({
+        query: async (text) => {
+          statements.push(text);
+          return { rows: [{ value: "saved" }] };
+        },
+        release: () => {
+          releases += 1;
+        },
+      }),
+      end: async () => {},
+    }),
+  });
+  const result = await db.transaction(async (connection) => {
+    const rows = await connection.query("INSERT INTO values_table(value) VALUES ($1) RETURNING value", ["saved"]);
+    return rows[0];
+  });
+  assert.deepEqual(result, { value: "saved" });
+  assert.deepEqual(statements, ["BEGIN", "INSERT INTO values_table(value) VALUES ($1) RETURNING value", "COMMIT"]);
+  assert.equal(releases, 1);
+  await db.close();
+});
+
+test("transactions roll back, release, and rethrow the callback error", async () => {
+  const marker = "callback marker";
+  const statements: string[] = [];
+  let releases = 0;
+  const db = new Database(base, {
+    fetchSecret: async () => JSON.stringify({ username: "app_user", password: "secret" }),
+    createPool: () => ({
+      query: async () => ({ rows: [] }),
+      connect: async () => ({
+        query: async (text) => {
+          statements.push(text);
+          return { rows: [] };
+        },
+        release: () => {
+          releases += 1;
+        },
+      }),
+      end: async () => {},
+    }),
+  });
+  const failure = new Error(marker);
+  await assert.rejects(db.transaction(async () => {
+    throw failure;
+  }), (error: unknown) => error === failure);
+  assert.deepEqual(statements, ["BEGIN", "ROLLBACK"]);
+  assert.equal(releases, 1);
+  await db.close();
+});
+
 // Integration tests against the validation environment's scratch PostgreSQL.
 const env = process.env;
 const live = ["HOST", "DATABASE", "USER", "PASSWORD", "CA"].every((suffix) => {
@@ -226,6 +323,19 @@ test("integration: a connection with the configured CA succeeds", { skip: !live 
   try {
     await db.query("SELECT 1");
     assert.equal(await db.ready(), true);
+  } finally {
+    await db.close();
+  }
+});
+
+test("integration: bound values preserve quote characters", { skip: !live }, async () => {
+  const ca = readFileSync(env["ACP_TEST_PGCA"] as string, "utf8");
+  const db = new Database(liveSettings(ca), { fetchSecret: liveSecret });
+  const value = "Riley's value";
+  try {
+    await db.query("CREATE TEMP TABLE bound_values (value text)");
+    await db.query("INSERT INTO bound_values(value) VALUES ($1)", [value]);
+    assert.deepEqual(await db.queryRows("SELECT value FROM bound_values"), [{ value }]);
   } finally {
     await db.close();
   }

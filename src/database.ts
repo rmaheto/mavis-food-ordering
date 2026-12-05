@@ -10,9 +10,19 @@ const { Pool } = pg;
 
 export type PoolOptions = PoolConfig;
 
+export interface PoolClientLike {
+  query(text: string, values?: readonly unknown[]): Promise<unknown>;
+  release(): void;
+}
+
 export interface PoolLike {
-  query(text: string): Promise<unknown>;
+  query(text: string, values?: readonly unknown[]): Promise<unknown>;
+  connect?: () => Promise<PoolClientLike>;
   end(): Promise<void>;
+}
+
+export interface TransactionConnection {
+  query(text: string, values?: readonly unknown[]): Promise<unknown[]>;
 }
 
 // Returns the raw secret string for the given identifier.
@@ -116,11 +126,33 @@ function isAuthFailure(error: unknown): boolean {
   return error.code === "28P01" || error.code === "28000";
 }
 
+function safeQueryError(error: unknown): DatabaseError {
+  if (error instanceof DatabaseError) return error;
+  return new DatabaseError(isAuthFailure(error) ? "authentication_failed" : "query_failed");
+}
+
+function resultRows(result: unknown): unknown[] {
+  if (typeof result !== "object" || result === null) throw new DatabaseError("query_failed");
+  const rows: unknown = (result as { rows?: unknown }).rows;
+  if (!Array.isArray(rows)) throw new DatabaseError("query_failed");
+  return rows;
+}
+
 function defaultCreatePool(options: PoolOptions): PoolLike {
   const pool = new Pool(options);
   // Idle-client errors must never crash the process.
   pool.on("error", () => {});
-  return { query: (text) => pool.query(text), end: () => pool.end() };
+  return {
+    query: (text, values) => pool.query(text, values === undefined ? undefined : [...values]),
+    connect: async () => {
+      const client = await pool.connect();
+      return {
+        query: (text, values) => client.query(text, values === undefined ? undefined : [...values]),
+        release: () => client.release(),
+      };
+    },
+    end: () => pool.end(),
+  };
 }
 
 export class Database {
@@ -191,16 +223,72 @@ export class Database {
 
   // Runs a query over the shared pool. After an authentication failure the
   // secret is fetched again and a new pool is used, up to maxAttempts in total.
-  async query(text: string): Promise<unknown> {
+  async query(text: string, values?: readonly unknown[]): Promise<unknown> {
     const backstopMs = this.#connectionTimeoutMs + this.#queryTimeoutMs + 500;
     for (let attempt = 1; ; attempt += 1) {
       const pool = await this.#acquire();
       try {
-        return await withTimeout(pool.query(text), backstopMs);
+        return await withTimeout(pool.query(text, values), backstopMs);
       } catch (error) {
         if (!isAuthFailure(error)) throw new DatabaseError("query_failed");
         this.#discard(pool);
         if (attempt >= this.#maxAttempts) throw new DatabaseError("authentication_failed");
+      }
+    }
+  }
+
+  // Runs a parameterized statement and returns its rows.
+  async queryRows(text: string, values: readonly unknown[] = []): Promise<unknown[]> {
+    return resultRows(await this.query(text, values));
+  }
+
+  // Runs the callback on one connection and keeps callback failures unchanged.
+  async transaction<T>(
+    callback: (connection: TransactionConnection) => Promise<T> | T,
+  ): Promise<T> {
+    const pool = await this.#acquire();
+    if (pool.connect === undefined) throw new DatabaseError("query_failed");
+
+    let client: PoolClientLike;
+    try {
+      client = await pool.connect();
+    } catch (error) {
+      throw safeQueryError(error);
+    }
+
+    const run = async (text: string, values?: readonly unknown[]): Promise<unknown> => {
+      try {
+        return await withTimeout(
+          client.query(text, values),
+          this.#connectionTimeoutMs + this.#queryTimeoutMs + 500,
+        );
+      } catch (error) {
+        throw safeQueryError(error);
+      }
+    };
+
+    try {
+      await run("BEGIN");
+      let output: T;
+      try {
+        output = await callback({
+          query: async (text, values = []) => resultRows(await run(text, values)),
+        });
+      } catch (error) {
+        try {
+          await run("ROLLBACK");
+        } catch {
+          // Preserve the callback failure.
+        }
+        throw error;
+      }
+      await run("COMMIT");
+      return output;
+    } finally {
+      try {
+        client.release();
+      } catch {
+        // Do not replace a transaction result with a cleanup failure.
       }
     }
   }
