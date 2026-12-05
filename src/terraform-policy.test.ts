@@ -407,18 +407,25 @@ test("database and endpoint ingress remain limited to application and one-off gr
 
   const endpoints = requiredBlock(terraformText, "resource", "aws_security_group", "endpoints");
   const endpointIngress = childBlocks(endpoints.body, "ingress");
-  assert.equal(endpointIngress.length, 1, "Endpoint security group must have one ingress rule");
-  assert.deepEqual(endpointIngress.map((rule) => ({
+  assert.equal(endpointIngress.length, 2, "Endpoint security group must have two ingress rules");
+  const actualEndpointIngress = endpointIngress.map((rule) => ({
     from: compact(expression(rule.body, "from_port")),
     to: compact(expression(rule.body, "to_port")),
     protocol: compact(expression(rule.body, "protocol")),
     groups: securityGroupReferences(expression(rule.body, "security_groups")),
     cidrs: strings(expression(rule.body, "cidr_blocks")),
-  })), [{
+  })).sort((left, right) => (left.groups[0] ?? "").localeCompare(right.groups[0] ?? ""));
+  assert.deepEqual(actualEndpointIngress, [{
     from: "443",
     to: "443",
     protocol: '"tcp"',
-    groups: ["aws_security_group.app.id", "aws_security_group.task.id"],
+    groups: ["aws_security_group.app.id"],
+    cidrs: [],
+  }, {
+    from: "443",
+    to: "443",
+    protocol: '"tcp"',
+    groups: ["aws_security_group.task.id"],
     cidrs: [],
   }], "Endpoint ingress must allow TCP 443 only from application and one-off groups");
 });
