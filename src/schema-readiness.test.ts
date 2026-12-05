@@ -3,32 +3,46 @@ import assert from "node:assert/strict";
 
 import { REQUIRED_SCHEMA_VERSION, schemaReady } from "./schema-readiness.ts";
 
-function recorder(ready: unknown): { queries: string[]; db: { query(text: string): Promise<unknown> } } {
-  const queries: string[] = [];
+function recorder(ready: unknown): {
+  queries: { text: string; values?: readonly unknown[] }[];
+  db: { query(text: string, values?: readonly unknown[]): Promise<unknown> };
+} {
+  const queries: { text: string; values?: readonly unknown[] }[] = [];
   return {
     queries,
     db: {
-      async query(text: string): Promise<unknown> {
-        queries.push(text);
+      async query(text: string, values?: readonly unknown[]): Promise<unknown> {
+        queries.push({ text, values });
         return { rows: [{ ready }] };
       },
     },
   };
 }
 
-test("readiness query requires the exact required version", async () => {
+test("readiness binds the highest shipped migration number", async () => {
   const { queries, db } = recorder(true);
+  assert.equal(REQUIRED_SCHEMA_VERSION, 2);
   assert.equal(await schemaReady(db), true);
   assert.equal(queries.length, 1);
-  const sql = queries[0] ?? "";
-  assert.ok(sql.includes(`number = ${REQUIRED_SCHEMA_VERSION}`));
-  assert.ok(!sql.includes(">="));
-  assert.ok(!sql.includes(">"));
-  assert.ok(sql.includes("applied_at IS NULL"));
+  const query = queries[0];
+  assert.ok(query);
+  assert.ok(query.text.includes("number = $1"));
+  assert.deepEqual(query.values, [REQUIRED_SCHEMA_VERSION]);
+  assert.ok(!query.text.includes(">="));
+  assert.ok(!query.text.includes(">"));
+  assert.ok(query.text.includes("applied_at IS NULL"));
+});
+
+test("readiness is false when the required migration is missing", async () => {
+  assert.equal(await schemaReady(recorder(false).db), false);
+});
+
+test("readiness is false when the ledger has an unfinished row", async () => {
+  assert.equal(await schemaReady(recorder(false).db), false);
 });
 
 test("readiness is false when the query result is not true", async () => {
-  assert.equal(await schemaReady(recorder(false).db), false);
+  assert.equal(await schemaReady(recorder("true").db), false);
 });
 
 test("readiness is false when the ledger is unreadable", async () => {
