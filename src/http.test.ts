@@ -5,11 +5,12 @@ import type { Server } from "node:http";
 import type { AddressInfo } from "node:net";
 import { rootCertificates } from "node:tls";
 import { Database } from "./database.ts";
+import { AdminAuth } from "./admin-auth.ts";
 import { createApp, defaultRoutes, installShutdown, routeKey, shutdown } from "./http.ts";
 import type { Routes } from "./http.ts";
 
-async function start(routes?: Routes): Promise<{ server: Server; base: string }> {
-  const server = createApp(routes);
+async function start(routes?: Routes, auth?: AdminAuth): Promise<{ server: Server; base: string }> {
+  const server = createApp(routes, auth);
   await new Promise<void>((resolve) => server.listen(0, "127.0.0.1", resolve));
   const { port } = server.address() as AddressInfo;
   return { server, base: `http://127.0.0.1:${port}` };
@@ -47,12 +48,8 @@ test("a throwing handler answers a generic 500", async () => {
   const prevError = console.error;
   console.error = () => {};
   const routes = defaultRoutes();
-  routes.set(routeKey("GET", "/sync"), () => {
-    throw new Error(marker);
-  });
-  routes.set(routeKey("GET", "/async"), async () => {
-    throw new Error(marker);
-  });
+  routes.set(routeKey("GET", "/sync"), () => { throw new Error(marker); });
+  routes.set(routeKey("GET", "/async"), async () => { throw new Error(marker); });
   const { server, base } = await start(routes);
   try {
     for (const path of ["/sync", "/async"]) {
@@ -101,15 +98,9 @@ test("GET /ready answers 200 when the readiness check succeeds", async () => {
   }
 });
 
-test("GET /ready answers a generic 503 when the check fails, throws or is absent", async () => {
+test("GET /ready answers a generic 503 when check fails, throws or is absent", async () => {
   const marker = "MARKER_VALUE_12345";
-  const checks = [
-    async () => false,
-    async () => {
-      throw new Error(marker);
-    },
-    undefined,
-  ];
+  const checks = [async () => false, async () => { throw new Error(marker); }, undefined];
   for (const check of checks) {
     const { server, base } = await start(defaultRoutes(check));
     try {
@@ -126,21 +117,10 @@ test("GET /ready answers a generic 503 when the check fails, throws or is absent
 });
 
 test("GET /ready answers 503 with an unreachable database and GET / stays 200", async () => {
-  const db = new Database(
-    {
-      host: "db.example.internal",
-      port: 5432,
-      name: "appdb",
-      ca: rootCertificates[0] as string,
-      secretArn: "arn:aws:secretsmanager:eu-west-1:123456789012:secret:example/db-AbCdEf",
-      region: "eu-west-1",
-    },
-    {
-      fetchSecret: async () => {
-        throw new Error("unreachable");
-      },
-    },
-  );
+  const db = new Database({
+    host: "db.example.internal", port: 5432, name: "appdb", ca: rootCertificates[0] as string,
+    secretArn: "arn:aws:secretsmanager:eu-west-1:123456789012:secret:example/db-AbCdEf", region: "eu-west-1",
+  }, { fetchSecret: async () => { throw new Error("unreachable"); } });
   const { server, base } = await start(defaultRoutes(() => db.ready()));
   try {
     assert.equal((await fetch(`${base}/ready`)).status, 503);
@@ -152,18 +132,42 @@ test("GET /ready answers 503 with an unreachable database and GET / stays 200", 
   }
 });
 
-test("GET / does not consult the readiness check", async () => {
+test("GET / does not consult readiness", async () => {
   let calls = 0;
-  const { server, base } = await start(
-    defaultRoutes(async () => {
-      calls += 1;
-      return false;
-    }),
-  );
+  const { server, base } = await start(defaultRoutes(async () => { calls += 1; return false; }));
   try {
     assert.equal((await fetch(`${base}/`)).status, 200);
     assert.equal(calls, 0);
-  } finally {
-    await shutdown(server);
-  }
+  } finally { await shutdown(server); }
+});
+
+test("admin pages, APIs and unknown admin paths are refused before handlers", async () => {
+  let queries = 0;
+  const auth = new AdminAuth({ queryRows: async () => { queries += 1; return []; } });
+  let protectedHandlerCalls = 0;
+  const routes = defaultRoutes(undefined, auth);
+  routes.set(routeKey("GET", "/admin/orders"), () => { protectedHandlerCalls += 1; });
+  const { server, base } = await start(routes, auth);
+  try {
+    for (const path of ["/admin/orders", "/admin/api/orders", "/admin/not-a-route"]) {
+      const response = await fetch(`${base}${path}`);
+      assert.equal(response.status, 401);
+      assert.deepEqual(await response.json(), { error: "unauthorized" });
+    }
+    assert.equal(protectedHandlerCalls, 0);
+    assert.equal(queries, 3);
+    assert.equal((await fetch(`${base}/`)).status, 200);
+    assert.equal((await fetch(`${base}/ready`)).status, 503);
+    assert.equal((await fetch(`${base}/admin/auth/sign-in`, { method: "POST" })).status, 400);
+    assert.equal((await fetch(`${base}/admin/signup`, { method: "POST" })).status, 401);
+  } finally { await shutdown(server); }
+});
+
+// Keep the production TLS/readiness behavior exercised by the original HTTP suite.
+test("root stays available even when database readiness is absent", async () => {
+  const { server, base } = await start();
+  try {
+    assert.equal((await fetch(`${base}/`)).status, 200);
+    assert.equal((await fetch(`${base}/ready`)).status, 503);
+  } finally { await shutdown(server); }
 });
