@@ -5,7 +5,6 @@ import { pathToFileURL } from "node:url";
 import { GetSecretValueCommand, PutSecretValueCommand, SecretsManagerClient } from "@aws-sdk/client-secrets-manager";
 import pg from "pg";
 import type { Client as PgClient } from "pg";
-import { SECRET_ARN } from "./config.ts";
 import { LEDGER_DDL } from "./ledger.ts";
 import { LEDGER_TABLE } from "./schema-readiness.ts";
 
@@ -33,46 +32,62 @@ interface Settings {
   migrationRole: string; rotate: boolean;
 }
 interface Credentials { username: string; password: string }
+interface ParsedSecretArn { partition: string; region: string; account: string; name: string }
 const REQUIRED = ["DB_HOST", "DB_PORT", "DB_NAME", "DB_CA_FILE", "APP_REGION", "MASTER_DB_SECRET_ARN", "DB_SECRET_ARN", "MIGRATION_DB_SECRET_ARN", "APP_DB_ROLE", "MIGRATION_DB_ROLE"] as const;
 const SECRET_VARIABLES = ["MASTER_DB_SECRET_ARN", "DB_SECRET_ARN", "MIGRATION_DB_SECRET_ARN"] as const;
-const MASTER_SECRET_ARN = /^arn:aws[a-z-]*:secretsmanager:[a-z0-9-]+:\d{12}:secret:[A-Za-z0-9/_+=.@!-]+$/;
+
+function parseSecretArn(arn: string, variable: typeof SECRET_VARIABLES[number]): ParsedSecretArn | undefined {
+  if (arn.length > 2048 || arn.split("").some((character) => character.trim() === "")) return undefined;
+  const match = /^arn:(aws(?:-cn|-us-gov)?):secretsmanager:([a-z0-9-]+):([0-9]{12}):secret:([A-Za-z0-9/_+=.@!-]+)$/.exec(arn);
+  if (!match) return undefined;
+  const name = match[4] as string;
+  if (variable !== "MASTER_DB_SECRET_ARN" && name.includes("!")) return undefined;
+  if (!/^.+-[A-Za-z0-9]{6}$/.test(name)) return undefined;
+  return { partition: match[1] as string, region: match[2] as string, account: match[3] as string, name };
+}
+
+function withoutGeneratedSuffix(arn: string): string {
+  return arn.replace(/-[A-Za-z0-9]{6}$/, "");
+}
+function sameSecretIdentity(left: string, right: string): boolean {
+  return left === right || withoutGeneratedSuffix(left) === right || left === withoutGeneratedSuffix(right) ||
+    withoutGeneratedSuffix(left) === withoutGeneratedSuffix(right);
+}
 
 function validateSecretSettings(vars: Map<string, string>): void {
+  const parsed = new Map<typeof SECRET_VARIABLES[number], ParsedSecretArn>();
   const invalid: string[] = [];
   for (const variable of SECRET_VARIABLES) {
     const arn = vars.get(variable);
-    const pattern = variable === "MASTER_DB_SECRET_ARN" ? MASTER_SECRET_ARN : SECRET_ARN;
-    if (arn === undefined || arn.length > 2048 || !pattern.test(arn)) {
-      invalid.push(variable);
-      if (arn !== undefined) {
-        for (const other of SECRET_VARIABLES) {
-          if (other !== variable && vars.get(other) === arn) invalid.push(other);
-        }
-      }
-    }
+    const result = arn === undefined ? undefined : parseSecretArn(arn, variable);
+    if (result === undefined) invalid.push(variable);
+    else parsed.set(variable, result);
   }
-  if (invalid.length > 0) throw new ProvisionRolesError("configuration", `invalid ${[...new Set(invalid)].join(", ")}`);
-  const arns = SECRET_VARIABLES.map((variable) => vars.get(variable) as string);
-  const normalized = arns.map((arn) => arn.replace(/-[A-Za-z0-9]{6}$/, ""));
-  const duplicates: string[] = [];
-  for (let left = 0; left < arns.length; left++) {
-    for (let right = left + 1; right < arns.length; right++) {
-      if (arns[left] === arns[right] || normalized[left] === normalized[right]) {
-        duplicates.push(`${SECRET_VARIABLES[left]}, ${SECRET_VARIABLES[right]}`);
-      }
-    }
-  }
-  if (duplicates.length > 0) throw new ProvisionRolesError("configuration", `duplicate ${duplicates.join("; ")}`);
+  if (invalid.length > 0) throw new ProvisionRolesError("configuration", `invalid ${invalid.join(", ")}`);
 
-  const parsed = arns.map((arn) => {
-    const fields = arn.split(":");
-    return { region: fields[3] as string, account: fields[4] as string };
-  });
-  const appRegion = vars.get("APP_REGION") as string;
+  const arns = SECRET_VARIABLES.map((variable) => vars.get(variable) as string);
+  const collisions: string[] = [];
+  for (let left = 0; left < SECRET_VARIABLES.length; left++) {
+    for (let right = left + 1; right < SECRET_VARIABLES.length; right++) {
+      if (sameSecretIdentity(arns[left] as string, arns[right] as string)) {
+        collisions.push(`${SECRET_VARIABLES[left]}, ${SECRET_VARIABLES[right]}`);
+      }
+    }
+  }
+  if (collisions.length > 0) throw new ProvisionRolesError("configuration", `duplicate ${collisions.join("; ")}`);
+
   const mismatches: string[] = [];
-  if (parsed.some((item) => item.account !== parsed[0]?.account)) mismatches.push("MASTER_DB_SECRET_ARN, DB_SECRET_ARN, MIGRATION_DB_SECRET_ARN");
-  if (parsed.some((item) => item.region !== parsed[0]?.region)) mismatches.push("MASTER_DB_SECRET_ARN, DB_SECRET_ARN, MIGRATION_DB_SECRET_ARN");
-  if (parsed.some((item) => item.region !== appRegion)) mismatches.push("APP_REGION");
+  const firstVariable = SECRET_VARIABLES[0];
+  const first = parsed.get(firstVariable) as ParsedSecretArn;
+  for (const variable of SECRET_VARIABLES.slice(1)) {
+    const item = parsed.get(variable) as ParsedSecretArn;
+    if (item.partition !== first.partition || item.account !== first.account || item.region !== first.region) {
+      mismatches.push(`${firstVariable}, ${variable}`);
+    }
+  }
+  for (const variable of SECRET_VARIABLES) {
+    if ((parsed.get(variable) as ParsedSecretArn).region !== vars.get("APP_REGION")) mismatches.push(variable, "APP_REGION");
+  }
   if (mismatches.length > 0) throw new ProvisionRolesError("configuration", `inconsistent ${[...new Set(mismatches)].join(", ")}`);
 }
 
@@ -108,7 +123,7 @@ export async function writeProvisionSecret(
   configured: Pick<Settings, "masterArn" | "appArn" | "migrationArn">,
   writer: ProvisionSecretWriter,
 ): Promise<void> {
-  if (arn === configured.masterArn || (arn !== configured.appArn && arn !== configured.migrationArn)) {
+  if (sameSecretIdentity(arn, configured.masterArn) || (arn !== configured.appArn && arn !== configured.migrationArn)) {
     throw new ProvisionRolesError("secret write guard");
   }
   await writer(arn, value);
