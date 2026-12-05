@@ -118,17 +118,17 @@ test("integration: least-privilege logins, ledger access and safe logs", { skip:
       assert.equal(role["rolinherit"], false);
     }
     const memberships = await migration.query(
-      "SELECT member_role.rolname AS member, granted_role.rolname AS granted, m.admin_option, m.set_option, m.inherit_option FROM pg_auth_members m JOIN pg_roles member_role ON member_role.oid=m.member JOIN pg_roles granted_role ON granted_role.oid=m.roleid WHERE m.member=(SELECT oid FROM pg_roles WHERE rolname=$1) OR m.roleid IN (SELECT oid FROM pg_roles WHERE rolname=ANY($2))",
-      [f.bootstrap, [f.app, f.migration]],
+      "SELECT member_role.rolname AS member, granted_role.rolname AS granted, m.admin_option, m.set_option, m.inherit_option FROM pg_auth_members m JOIN pg_roles member_role ON member_role.oid=m.member JOIN pg_roles granted_role ON granted_role.oid=m.roleid WHERE m.roleid IN (SELECT oid FROM pg_roles WHERE rolname=ANY($1))",
+      [[f.app, f.migration]],
     );
-    assert.ok(memberships.rows.length > 0, "PostgreSQL 16 retains an administrative-only grant for the role creator");
+    assert.equal(memberships.rows.length, 2, "only creator grants on provisioned roles remain");
     for (const membership of memberships.rows as Array<Record<string, unknown>>) {
+      assert.equal(membership["member"], f.bootstrap);
+      assert.ok([f.app, f.migration].includes(membership["granted"] as string));
       assert.equal(membership["set_option"], false);
       assert.equal(membership["inherit_option"], false);
       assert.equal(membership["admin_option"], true);
     }
-    assert.ok((memberships.rows as Array<Record<string, unknown>>).some((membership) =>
-      membership["member"] === f.bootstrap && membership["granted"] === f.migration));
     const bootstrap = await f.openAs(f.bootstrap, f.bootstrapPassword);
     const effectiveMembership = await bootstrap.query(
       "SELECT pg_has_role($1, 'SET') AS can_set, pg_has_role($1, 'USAGE') AS can_use",
@@ -140,6 +140,54 @@ test("integration: least-privilege logins, ledger access and safe logs", { skip:
     for (const secret of f.secrets.values()) assert.ok(!f.logs.join("\n").includes(credentials(secret).password));
     assert.ok(!f.logs.join("\n").includes("SCRAM-SHA-256$"));
   });
+});
+
+test("integration: unrelated bootstrap memberships do not invalidate provisioned roles", { skip: !live }, async () => {
+  const unrelated = randomName("acp_unrelated");
+  try {
+    await withFixture(async (f) => {
+      const admin = await connect(value("DATABASE"));
+      try {
+        await admin.query(`CREATE ROLE ${quote(unrelated)}`);
+        await admin.query(`GRANT ${quote(unrelated)} TO ${quote(f.bootstrap)}`);
+      } finally { await admin.end(); }
+      await f.run();
+      const bootstrap = await f.openAs(f.bootstrap, f.bootstrapPassword);
+      const result = await bootstrap.query(
+        "SELECT pg_has_role($1, 'SET') AS can_set, pg_has_role($1, 'USAGE') AS can_use",
+        [f.migration],
+      );
+      assert.equal(result.rows[0]?.["can_set"], false);
+      assert.equal(result.rows[0]?.["can_use"], false);
+      await assert.rejects(bootstrap.query(`SET ROLE ${quote(f.migration)}`));
+    });
+  } finally {
+    const admin = await connect(value("DATABASE"));
+    await admin.query(`DROP ROLE IF EXISTS ${quote(unrelated)}`).catch(() => {});
+    await admin.end();
+  }
+});
+
+test("integration: unexpected memberships on provisioned roles are rejected", { skip: !live }, async () => {
+  for (const usable of [false, true]) {
+    const unrelated = randomName("acp_delegate");
+    try {
+      await withFixture(async (f) => {
+        await f.run();
+        const admin = await connect(value("DATABASE"));
+        try {
+          await admin.query(`CREATE ROLE ${quote(unrelated)}`);
+          if (usable) await admin.query(`GRANT ${quote(f.app)} TO ${quote(unrelated)}`);
+          else await admin.query(`GRANT ${quote(f.app)} TO ${quote(unrelated)} WITH ADMIN OPTION, SET FALSE, INHERIT FALSE`);
+        } finally { await admin.end(); }
+        await assert.rejects(f.run(), /unexpected residual membership/);
+      });
+    } finally {
+      const admin = await connect(value("DATABASE"));
+      await admin.query(`DROP ROLE IF EXISTS ${quote(unrelated)}`).catch(() => {});
+      await admin.end();
+    }
+  }
 });
 
 test("integration: rerun preserves roles and secrets, rotation invalidates old passwords", { skip: !live }, async () => {

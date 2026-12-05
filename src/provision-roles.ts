@@ -172,9 +172,12 @@ export async function provisionRoles(options: ProvisionRolesOptions): Promise<vo
     await client.query("RESET ROLE");
     action = "revoke temporary membership";
     await client.query(`REVOKE ${ident(config.migrationRole)} FROM ${ident(bootstrap.username)}`);
+
+    // Inspect grants on the provisioned roles only. Other memberships held by the bootstrap
+    // principal are outside this operation and must not make provisioning fail.
     const residualMemberships = await client.query(
-      "SELECT 1 FROM pg_auth_members m WHERE (m.member=(SELECT oid FROM pg_roles WHERE rolname=$1) OR m.roleid IN (SELECT oid FROM pg_roles WHERE rolname=ANY($2))) AND NOT (m.member=(SELECT oid FROM pg_roles WHERE rolname=$1) AND m.roleid IN (SELECT oid FROM pg_roles WHERE rolname=ANY($2)) AND m.admin_option AND NOT m.set_option AND NOT m.inherit_option) LIMIT 1",
-      [bootstrap.username, [config.appRole, config.migrationRole]],
+      "SELECT member_role.rolname AS member, granted_role.rolname AS granted FROM pg_auth_members m JOIN pg_roles member_role ON member_role.oid=m.member JOIN pg_roles granted_role ON granted_role.oid=m.roleid WHERE m.roleid IN (SELECT oid FROM pg_roles WHERE rolname=ANY($1)) AND NOT (m.member=(SELECT oid FROM pg_roles WHERE rolname=$2) AND m.admin_option IS TRUE AND m.set_option IS FALSE AND m.inherit_option IS FALSE) LIMIT 1",
+      [[config.appRole, config.migrationRole], bootstrap.username],
     );
     if (residualMemberships.rowCount !== 0) throw new ProvisionRolesError(action, "unexpected residual membership remains");
     log("revoked", bootstrap.username, config.migrationRole);
