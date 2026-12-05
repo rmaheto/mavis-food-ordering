@@ -118,10 +118,25 @@ test("integration: least-privilege logins, ledger access and safe logs", { skip:
       assert.equal(role["rolinherit"], false);
     }
     const memberships = await migration.query(
-      "SELECT 1 FROM pg_auth_members WHERE member=(SELECT oid FROM pg_roles WHERE rolname=$1) OR roleid IN (SELECT oid FROM pg_roles WHERE rolname=ANY($2))",
+      "SELECT member_role.rolname AS member, granted_role.rolname AS granted, m.admin_option, m.set_option, m.inherit_option FROM pg_auth_members m JOIN pg_roles member_role ON member_role.oid=m.member JOIN pg_roles granted_role ON granted_role.oid=m.roleid WHERE m.member=(SELECT oid FROM pg_roles WHERE rolname=$1) OR m.roleid IN (SELECT oid FROM pg_roles WHERE rolname=ANY($2))",
       [f.bootstrap, [f.app, f.migration]],
     );
-    assert.equal(memberships.rowCount, 0);
+    assert.ok(memberships.rows.length > 0, "PostgreSQL 16 retains an administrative-only grant for the role creator");
+    for (const membership of memberships.rows as Array<Record<string, unknown>>) {
+      assert.equal(membership["set_option"], false);
+      assert.equal(membership["inherit_option"], false);
+      assert.equal(membership["admin_option"], true);
+    }
+    assert.ok((memberships.rows as Array<Record<string, unknown>>).some((membership) =>
+      membership["member"] === f.bootstrap && membership["granted"] === f.migration));
+    const bootstrap = await f.openAs(f.bootstrap, f.bootstrapPassword);
+    const effectiveMembership = await bootstrap.query(
+      "SELECT pg_has_role($1, 'SET') AS can_set, pg_has_role($1, 'USAGE') AS can_use",
+      [f.migration],
+    );
+    assert.equal(effectiveMembership.rows[0]?.["can_set"], false);
+    assert.equal(effectiveMembership.rows[0]?.["can_use"], false);
+    await assert.rejects(bootstrap.query(`SET ROLE ${quote(f.migration)}`));
     for (const secret of f.secrets.values()) assert.ok(!f.logs.join("\n").includes(credentials(secret).password));
     assert.ok(!f.logs.join("\n").includes("SCRAM-SHA-256$"));
   });
