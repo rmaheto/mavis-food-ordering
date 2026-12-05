@@ -23,8 +23,8 @@ variable "project_name" {
   type        = string
 
   validation {
-    condition     = can(regex("^[a-z0-9][a-z0-9-]{0,11}$", var.project_name))
-    error_message = "project_name must contain 1 to 12 lowercase letters, numbers, or hyphens."
+    condition     = can(regex("^[a-z0-9][a-z0-9-]{0,23}$", var.project_name))
+    error_message = "project_name must contain 1 to 24 lowercase letters, digits, or hyphens, starting with a lowercase letter or digit."
   }
 }
 
@@ -33,8 +33,8 @@ variable "environment" {
   type        = string
 
   validation {
-    condition     = can(regex("^[a-z0-9][a-z0-9-]{0,11}$", var.environment))
-    error_message = "environment must contain 1 to 12 lowercase letters, numbers, or hyphens."
+    condition     = can(regex("^[a-z0-9][a-z0-9-]{0,23}$", var.environment))
+    error_message = "environment must contain 1 to 24 lowercase letters, digits, or hyphens, starting with a lowercase letter or digit."
   }
 }
 
@@ -120,10 +120,10 @@ resource "aws_s3_bucket_policy" "state" {
   policy = jsonencode({
     Version = "2012-10-17"
     Statement = [{
-      Sid = "DenyInsecureTransport"
-      Effect = "Deny"
+      Sid       = "DenyInsecureTransport"
+      Effect    = "Deny"
       Principal = "*"
-      Action = "s3:*"
+      Action    = "s3:*"
       Resource = [
         aws_s3_bucket.state.arn,
         "${aws_s3_bucket.state.arn}/*"
