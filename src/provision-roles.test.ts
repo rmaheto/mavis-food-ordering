@@ -5,7 +5,7 @@ import { readFileSync } from "node:fs";
 import pg from "pg";
 import type { Client as PgClient } from "pg";
 import { LEDGER_TABLE } from "./schema-readiness.ts";
-import { provisionRoles, ProvisionRolesError, writeProvisionSecret } from "./provision-roles.ts";
+import { provisionRoles, ProvisionRolesError, secretArnMatches, writeProvisionSecret } from "./provision-roles.ts";
 
 const MASTER_ARN = "arn:aws:secretsmanager:eu-west-1:123456789012:secret:rds!db-550e8400-e29b-41d4-a716-446655440000-a1b2c3";
 const APP_ARN = "arn:aws:secretsmanager:eu-west-1:123456789012:secret:app-db-a1b2c3";
@@ -128,6 +128,53 @@ async function assertRejectedBeforeCalls(env: NodeJS.ProcessEnv, named?: string)
   assert.deepEqual(fetchCalls, []);
   assert.deepEqual(writerCalls, []);
 }
+
+test("all required configuration values reject absent, empty, and whitespace values before secret calls", async () => {
+  const variables = ["DB_HOST", "DB_PORT", "DB_NAME", "DB_CA_FILE", "APP_REGION", "MASTER_DB_SECRET_ARN", "DB_SECRET_ARN", "MIGRATION_DB_SECRET_ARN", "APP_DB_ROLE", "MIGRATION_DB_ROLE"];
+  for (const variable of variables) {
+    for (const invalid of [undefined, "", " \t\n"]) {
+      const env = invalidEnv();
+      if (invalid === undefined) delete env[variable];
+      else env[variable] = invalid;
+      await assertRejectedBeforeCalls(env, variable);
+    }
+  }
+});
+
+test("returned secret ARN identity uses exact equality and fails closed", () => {
+  assert.equal(secretArnMatches(APP_ARN, APP_ARN), true);
+  assert.equal(secretArnMatches(APP_ARN, APP_ARN.replace("app-db-a1b2c3", "app-db-d4e5f6")), false);
+  assert.equal(secretArnMatches(APP_ARN, APP_ARN.replace(/-[A-Za-z0-9]{6}$/, "")), false);
+  assert.equal(secretArnMatches(APP_ARN, undefined), false);
+});
+
+test("master read identity mismatch and absent ARN fail before parsing or database access", async () => {
+  for (const returnedArn of ["arn:aws:secretsmanager:eu-west-1:123456789012:secret:other-a1b2c3", undefined]) {
+    const env = { ...invalidEnv(), DB_HOST: "127.0.0.1", DB_PORT: "1", DB_CA_FILE: "/dev/null" };
+    const fetchCalls: string[] = [];
+    const writerCalls: string[] = [];
+    await assert.rejects(provisionRoles({
+      env,
+      fetchSecret: async (arn) => { fetchCalls.push(arn); return { arn: returnedArn, secretString: "not parseable credentials" }; },
+      putSecret: async (arn) => { writerCalls.push(arn); },
+    }), (error: unknown) => error instanceof ProvisionRolesError && error.step === "master secret" &&
+      !error.message.includes(MASTER_ARN) && !error.message.includes("not parseable credentials"));
+    assert.deepEqual(fetchCalls, [MASTER_ARN]);
+    assert.deepEqual(writerCalls, []);
+  }
+  const noSuffix = APP_ARN.replace(/-[A-Za-z0-9]{6}$/, "");
+  assert.equal(secretArnMatches(APP_ARN, noSuffix), false);
+});
+
+test("secret write identity mismatch uses safe rotation recovery error", async () => {
+  const configured = { masterArn: MASTER_ARN, appArn: APP_ARN, migrationArn: MIGRATION_ARN };
+  for (const returnedArn of [undefined, APP_ARN.replace(/-[A-Za-z0-9]{6}$/, ""), MIGRATION_ARN]) {
+    await assert.rejects(writeProvisionSecret(APP_ARN, "private-password", configured,
+      async () => ({ arn: returnedArn })), (error: unknown) => error instanceof ProvisionRolesError &&
+        error.step === "secret write" && error.message.includes("rerun with rotation is required") &&
+        !error.message.includes(APP_ARN) && !error.message.includes("private-password"));
+  }
+});
 
 test("unsafe secret settings are rejected before retrieval or writes", async () => {
   const variables = ["MASTER_DB_SECRET_ARN", "DB_SECRET_ARN", "MIGRATION_DB_SECRET_ARN"] as const;
