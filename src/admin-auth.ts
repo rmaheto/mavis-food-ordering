@@ -1,7 +1,5 @@
 import { createHash, randomBytes, scrypt as scryptCallback, timingSafeEqual } from "node:crypto";
-import { promisify } from "node:util";
 
-const scrypt = promisify(scryptCallback);
 const SCRYPT_N = 1 << 14;
 const SCRYPT_R = 8;
 const SCRYPT_P = 1;
@@ -26,6 +24,20 @@ export interface SignInResult {
   readonly expiresAt: Date;
 }
 
+function deriveKey(
+  password: string,
+  salt: Buffer,
+  keyLength: number,
+  options: { N: number; r: number; p: number },
+): Promise<Buffer> {
+  return new Promise((resolve, reject) => {
+    scryptCallback(password, salt, keyLength, options, (error, derived) => {
+      if (error) reject(error);
+      else resolve(derived);
+    });
+  });
+}
+
 function digest(value: string): string {
   return createHash("sha256").update(value).digest("hex");
 }
@@ -33,7 +45,7 @@ function normalizeEmail(email: string): string { return email.trim().toLowerCase
 
 async function hashPassword(password: string): Promise<string> {
   const salt = randomBytes(16);
-  const derived = (await scrypt(password, salt, KEY_LENGTH, { N: SCRYPT_N, r: SCRYPT_R, p: SCRYPT_P })) as Buffer;
+  const derived = await deriveKey(password, salt, KEY_LENGTH, { N: SCRYPT_N, r: SCRYPT_R, p: SCRYPT_P });
   return `scrypt$${SCRYPT_N}$${SCRYPT_R}$${SCRYPT_P}$${salt.toString("hex")}$${derived.toString("hex")}`;
 }
 
@@ -48,7 +60,7 @@ async function verifyPassword(password: string, encoded: string): Promise<boolea
   if (n !== SCRYPT_N || r !== SCRYPT_R || p !== SCRYPT_P || !/^[a-f0-9]{32}$/.test(saltHex) || !/^[a-f0-9]{128}$/.test(keyHex)) return false;
   const expected = Buffer.from(keyHex, "hex");
   try {
-    const actual = (await scrypt(password, Buffer.from(saltHex, "hex"), expected.length, { N: n, r, p })) as Buffer;
+    const actual = await deriveKey(password, Buffer.from(saltHex, "hex"), expected.length, { N: n, r, p });
     return timingSafeEqual(actual, expected);
   } catch { return false; }
 }
