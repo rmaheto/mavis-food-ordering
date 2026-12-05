@@ -35,12 +35,14 @@ interface Settings {
 interface Credentials { username: string; password: string }
 const REQUIRED = ["DB_HOST", "DB_PORT", "DB_NAME", "DB_CA_FILE", "APP_REGION", "MASTER_DB_SECRET_ARN", "DB_SECRET_ARN", "MIGRATION_DB_SECRET_ARN", "APP_DB_ROLE", "MIGRATION_DB_ROLE"] as const;
 const SECRET_VARIABLES = ["MASTER_DB_SECRET_ARN", "DB_SECRET_ARN", "MIGRATION_DB_SECRET_ARN"] as const;
+const MASTER_SECRET_ARN = /^arn:aws[a-z-]*:secretsmanager:[a-z0-9-]+:\d{12}:secret:[A-Za-z0-9/_+=.@!-]+$/;
 
 function validateSecretSettings(vars: Map<string, string>): void {
   const invalid: string[] = [];
   for (const variable of SECRET_VARIABLES) {
     const arn = vars.get(variable);
-    if (arn === undefined || arn.length > 2048 || !SECRET_ARN.test(arn)) invalid.push(variable);
+    const pattern = variable === "MASTER_DB_SECRET_ARN" ? MASTER_SECRET_ARN : SECRET_ARN;
+    if (arn === undefined || arn.length > 2048 || !pattern.test(arn)) invalid.push(variable);
   }
   if (invalid.length > 0) throw new ProvisionRolesError("configuration", `invalid ${invalid.join(", ")}`);
   const arns = SECRET_VARIABLES.map((variable) => vars.get(variable) as string);
@@ -57,7 +59,7 @@ function validateSecretSettings(vars: Map<string, string>): void {
 
   const parsed = arns.map((arn) => {
     const fields = arn.split(":");
-    return { region: fields[3] as string, account: fields[4] as string, name: fields.slice(5).join(":").replace(/^secret:/, "") };
+    return { region: fields[3] as string, account: fields[4] as string };
   });
   const appRegion = vars.get("APP_REGION") as string;
   const mismatches: string[] = [];
@@ -65,10 +67,6 @@ function validateSecretSettings(vars: Map<string, string>): void {
   if (parsed.some((item) => item.region !== parsed[0]?.region)) mismatches.push("MASTER_DB_SECRET_ARN, DB_SECRET_ARN, MIGRATION_DB_SECRET_ARN");
   if (parsed.some((item) => item.region !== appRegion)) mismatches.push("APP_REGION");
   if (mismatches.length > 0) throw new ProvisionRolesError("configuration", `inconsistent ${[...new Set(mismatches)].join(", ")}`);
-  const managed = [1, 2].filter((index) => parsed[index]?.name.startsWith("rds!"));
-  if (managed.length > 0) {
-    throw new ProvisionRolesError("configuration", `service-managed ${managed.map((index) => SECRET_VARIABLES[index]).join(", ")}`);
-  }
 }
 
 function readSettings(env: Environment): Settings {
@@ -247,7 +245,10 @@ export async function provisionRoles(options: ProvisionRolesOptions): Promise<vo
       try {
         await writeProvisionSecret(item.arn, JSON.stringify({ username: item.role, password: item.password }), config, put);
         log("wrote secret", item.role, "credential");
-      } catch { throw new ProvisionRolesError("secret write", `failed for ${item.role}; a rerun with rotation is required`); }
+      } catch (error) {
+        if (error instanceof ProvisionRolesError && error.step === "secret write guard") throw error;
+        throw new ProvisionRolesError("secret write", `failed for ${item.role}; a rerun with rotation is required`);
+      }
     }
   } catch (error) {
     if (!committed) {
