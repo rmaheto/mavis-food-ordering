@@ -15,7 +15,7 @@ This runbook provisions the Terraform environment in `infra/terraform`, creates 
 
 ## 2. Prerequisites and operator permissions
 
-Before starting, confirm the reviewed environment, region, Terraform workspace and backend, non-secret variable values, image source, database recovery expectations, and an approved maintenance window. Terraform must meet the version requirement in `versions.tf` and use the configured AWS provider. Configure remote state protection and locking before a shared or production apply.
+Before starting, confirm the reviewed environment, region, Terraform workspace and backend, non-secret variable values, image source, database recovery expectations, and an approved maintenance window. Terraform must meet the version requirement in `versions.tf` and use the configured AWS provider. Configure remote state protection and locking before a shared or production apply. See [section 16](#16-terraform-remote-state) for the bootstrap and recovery procedure.
 
 Operators require permissions to run Terraform plan and apply for the approved resources; build and push the container image to the private ECR repository; start a deliberate ECS Fargate run; inspect ECS status and CloudWatch logs; and read non-sensitive Terraform outputs. A second person must review and approve each plan. Use separate least-privilege identities where available. Operators never read, copy, print, or place a secret value in a terminal, variable file, log, ticket, or deployment record. No human handles a database password.
 
@@ -165,3 +165,20 @@ Retain the reviewed plan and approval, apply result, non-secret Terraform output
 - [ ] HTTPS root and `/ready` checks succeeded; image delivery endpoint and application functions were checked.
 - [ ] TLS verification, private network paths, secret custody, log access, and backup status were validated.
 - [ ] Audit evidence is stored securely, and no secret value appears in terminal history, logs, plan artifacts, or records.
+- [ ] Remote state uses separate environment keys, protected versioned storage, native locking, and the documented recovery process.
+
+## 16. Terraform remote state
+
+Use one protected state bucket and one state key for each environment. Never share a key between environments, and do not use Terraform workspaces for environment separation. State includes resource details and ARNs, even when no secret values are present. Limit state readers to operators who need it for infrastructure work; do not grant broad or routine access.
+
+### Bootstrap and initialization
+
+For each environment and account, apply `infra/terraform/bootstrap` first with local state. Protect the resulting small local state file in approved protected storage; it contains resource details and must not be committed. Read the bootstrap outputs for the bucket name, key alias, and region, then create the real backend configuration file locally using those values and the environment's state key. Never commit that real file. From the main Terraform root, run initialization with the backend configuration file, for example `terraform init -backend-config=backend.hcl`. Keep the bootstrap state and main state separate.
+
+### Locking and concurrent applies
+
+The S3 backend uses its native lock file. Terraform obtains that lock before changing shared state. If a second apply starts while the lock is held, it cannot proceed and reports that state is locked; wait for the first apply to finish. Do not bypass the lock. Release a stale lock only after two people independently confirm that no apply is running and that the lock belongs to an abandoned operation. Record the confirmation and lock identifier, then use Terraform's force unlock procedure.
+
+### Recovery, retention, and access
+
+Bucket versioning retains earlier state object versions and provides recovery from an accidental or damaged state update. Identify the correct earlier object version and restore that state version before continuing. Run a fresh Terraform plan after restoration; it must show no unexpected change. Stop and investigate if the plan differs unexpectedly. Versioning and the lifecycle rule retain the newest ten noncurrent versions and expire older noncurrent versions after the configured retention days; incomplete multipart uploads are also removed. Preserve the protected bootstrap state file separately. State can reveal resource details and ARNs, but it must not contain secret values; only authorized infrastructure operators may read it.

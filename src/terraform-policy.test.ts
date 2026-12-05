@@ -15,6 +15,15 @@ function terraformSourceFiles(directory: URL): string[] {
     return entry.isFile() && entry.name.endsWith(".tf") ? [readFileSync(path, "utf8")] : [];
   });
 }
+function policyFiles(directory: URL): Array<{ path: string; content: string }> {
+  return readdirSync(directory, { withFileTypes: true }).flatMap((entry) => {
+    const path = new URL(entry.name, directory);
+    if (entry.isDirectory()) return policyFiles(new URL(`${entry.name}/`, directory));
+    return entry.isFile() && (entry.name.endsWith(".tf") || entry.name.endsWith(".example"))
+      ? [{ path: path.pathname, content: readFileSync(path, "utf8") }]
+      : [];
+  });
+}
 const terraformFiles = terraformSourceFiles(terraformDirectory);
 const terraformText = terraformFiles.join("\n");
 const ecsText = readFileSync(new URL("../infra/terraform/ecs.tf", import.meta.url), "utf8");
@@ -428,4 +437,72 @@ test("database and endpoint ingress remain limited to application and one-off gr
     groups: ["aws_security_group.task.id"],
     cidrs: [],
   }], "Endpoint ingress must allow TCP 443 only from application and one-off groups");
+});
+
+test("S3 backend is an empty partial backend", () => {
+  const backend = requiredBlock(terraformText, "backend", "s3");
+  assert.equal(compact(backend.body), "", "S3 backend must remain empty so init supplies every setting");
+});
+
+test("Terraform and example files contain no credentials or account number literals", () => {
+  const files = policyFiles(terraformDirectory);
+  for (const file of files) {
+    assert.doesNotMatch(file.content, /\bprofile\s*=|\baccess_key\s*=|\bsecret_key\s*=|\bAKIA[0-9A-Z]{16}\b/i, `${file.path} must not contain a profile or access key literal`);
+    assert.doesNotMatch(file.content, /\b[0-9]{12}\b/, `${file.path} must not contain an account number literal`);
+  }
+});
+
+test("backend example requires encryption, lock files, state key segments, and a KMS alias", () => {
+  const example = readFileSync(new URL("../infra/terraform/backend.hcl.example", import.meta.url), "utf8");
+  assert.match(example, /\bencrypt\s*=\s*true\b/, "Backend example must enable encryption");
+  assert.match(example, /\buse_lockfile\s*=\s*true\b/, "Backend example must enable native lock files");
+  assert.match(example, /<PROJECT>\/<ENVIRONMENT>\/terraform\.tfstate/, "Backend example key must use project, environment, and state file path segments");
+  assert.match(example, /kms_key_id\s*=\s*"alias\//, "Backend example must identify the KMS key alias");
+  assert.match(example, /real backend configuration file .* never committed/i, "Backend example must state that the real file is never committed");
+});
+
+test("bootstrap bucket and key retain destruction protections", () => {
+  const bootstrap = readFileSync(new URL("../infra/terraform/bootstrap/main.tf", import.meta.url), "utf8");
+  for (const [kind, label] of [["aws_s3_bucket", "state"], ["aws_kms_key", "state"]] as const) {
+    const resource = requiredBlock(bootstrap, "resource", kind, label);
+    const lifecycle = childBlocks(resource.body, "lifecycle");
+    assert.equal(lifecycle.length, 1, `${kind} must define its destruction protection lifecycle`);
+    assert.equal(compact(expression(lifecycle[0]?.body ?? "", "prevent_destroy")), "true", `${kind} must set prevent_destroy`);
+  }
+});
+
+test("bootstrap bucket has versioning, KMS encryption, four public access blocks, and ownership enforcement", () => {
+  const bootstrap = readFileSync(new URL("../infra/terraform/bootstrap/main.tf", import.meta.url), "utf8");
+  const versioning = requiredBlock(bootstrap, "resource", "aws_s3_bucket_versioning", "state");
+  assert.equal(strings(expression(childBlocks(versioning.body, "versioning_configuration")[0]?.body ?? "", "status"))[0], "Enabled", "State bucket versioning must be enabled");
+  const encryption = requiredBlock(bootstrap, "resource", "aws_s3_bucket_server_side_encryption_configuration", "state");
+  const encryptionRule = childBlocks(encryption.body, "rule")[0];
+  const defaultEncryption = childBlocks(encryptionRule?.body ?? "", "apply_server_side_encryption_by_default")[0];
+  assert.equal(strings(expression(defaultEncryption?.body ?? "", "sse_algorithm"))[0], "aws:kms", "State bucket must use KMS encryption");
+  assert.ok(expression(defaultEncryption?.body ?? "", "kms_master_key_id")?.includes("aws_kms_key.state.arn"), "State bucket encryption must use its bootstrap KMS key");
+  assert.equal(compact(expression(encryptionRule?.body ?? "", "bucket_key_enabled")), "true", "State bucket KMS key optimization must be enabled");
+  const publicBlock = requiredBlock(bootstrap, "resource", "aws_s3_bucket_public_access_block", "state");
+  for (const setting of ["block_public_acls", "block_public_policy", "ignore_public_acls", "restrict_public_buckets"]) {
+    assert.equal(compact(expression(publicBlock.body, setting)), "true", `State bucket public access control ${setting} must be enabled`);
+  }
+  const ownership = requiredBlock(bootstrap, "resource", "aws_s3_bucket_ownership_controls", "state");
+  assert.equal(strings(expression(childBlocks(ownership.body, "rule")[0]?.body ?? "", "object_ownership"))[0], "BucketOwnerEnforced", "State bucket must enforce bucket owner object ownership");
+});
+
+test("bootstrap denies insecure bucket transport and retains ten noncurrent versions", () => {
+  const bootstrap = readFileSync(new URL("../infra/terraform/bootstrap/main.tf", import.meta.url), "utf8");
+  const policy = requiredBlock(bootstrap, "resource", "aws_s3_bucket_policy", "state");
+  assert.ok(policy.text.includes("DenyInsecureTransport"), "State bucket policy must name its TLS denial");
+  assert.ok(policy.text.includes("aws:SecureTransport") && policy.text.includes('"false"'), "State bucket policy must deny requests without TLS");
+  const lifecycle = requiredBlock(bootstrap, "resource", "aws_s3_bucket_lifecycle_configuration", "state");
+  const rule = childBlocks(lifecycle.body, "rule")[0];
+  const expiration = childBlocks(rule?.body ?? "", "noncurrent_version_expiration")[0];
+  assert.equal(compact(expression(expiration?.body ?? "", "newer_noncurrent_versions")), "10", "Lifecycle must always retain the ten newest noncurrent versions");
+  assert.ok(expression(expiration?.body ?? "", "noncurrent_days")?.includes("var.noncurrent_version_retention_days"), "Lifecycle must use the configurable retention days");
+  assert.equal(childBlocks(rule?.body ?? "", "abort_incomplete_multipart_upload").length, 1, "Lifecycle must abort incomplete multipart uploads");
+});
+
+test("bootstrap defines no DynamoDB resource", () => {
+  const bootstrap = readFileSync(new URL("../infra/terraform/bootstrap/main.tf", import.meta.url), "utf8");
+  assert.equal(blocks(bootstrap, 'resource\\s+"aws_dynamodb_[^\\"]+"\\s+"[^\\"]+"').length, 0, "Bootstrap must not declare a DynamoDB resource");
 });

@@ -1,0 +1,7 @@
+# The real backend configuration file is created locally and is never committed.
+bucket         = "<STATE_BUCKET_NAME>"
+key            = "<PROJECT>/<ENVIRONMENT>/terraform.tfstate"
+region         = "<AWS_REGION>"
+encrypt        = true
+use_lockfile   = true
+kms_key_id     = "alias/<PROJECT>-<ENVIRONMENT>-terraform-state"
