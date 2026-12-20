@@ -4,6 +4,7 @@ import type { EventEmitter } from "node:events";
 
 export type Handler = (req: IncomingMessage, res: ServerResponse) => void | Promise<void>;
 export type Routes = Map<string, Handler>;
+export type PreDispatch = (req: IncomingMessage, res: ServerResponse) => Promise<boolean>;
 // Resolves true only when the database answered a query.
 export type Readiness = () => Promise<boolean>;
 
@@ -40,10 +41,11 @@ export function defaultRoutes(readiness?: Readiness): Routes {
   return routes;
 }
 
-export function createApp(routes: Routes = defaultRoutes()): Server {
+export function createApp(routes: Routes = defaultRoutes(), preDispatch?: PreDispatch): Server {
   return createServer(async (req, res) => {
     try {
       const path = (req.url ?? "/").split("?")[0] ?? "/";
+      if (preDispatch !== undefined && !(await preDispatch(req, res))) return;
       const handler = routes.get(routeKey(req.method ?? "GET", path));
       if (handler === undefined) {
         sendJson(res, 404, { error: "not_found" });

@@ -167,3 +167,27 @@ test("GET / does not consult the readiness check", async () => {
     await shutdown(server);
   }
 });
+
+test("pre-dispatch authorization refuses a route before its handler runs", async () => {
+  let dispatched = false;
+  const routes = defaultRoutes();
+  routes.set(routeKey("GET", "/admin/orders"), (_req, res) => {
+    dispatched = true;
+    res.end("should not reach here");
+  });
+  const server = createApp(routes, async (_req, res) => {
+    res.writeHead(401, { "content-type": "application/json" });
+    res.end(JSON.stringify({ error: "authentication_failed" }));
+    return false;
+  });
+  await new Promise<void>((resolve) => server.listen(0, "127.0.0.1", resolve));
+  const { port } = server.address() as AddressInfo;
+  try {
+    const response = await fetch(`http://127.0.0.1:${port}/admin/orders`);
+    assert.equal(response.status, 401);
+    assert.deepEqual(await response.json(), { error: "authentication_failed" });
+    assert.equal(dispatched, false);
+  } finally {
+    await shutdown(server);
+  }
+});
