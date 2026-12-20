@@ -3,6 +3,7 @@ import type { Config } from "./config.ts";
 import { createAdminAuth } from "./admin-auth.ts";
 import { Database } from "./database.ts";
 import { createMenuRoutes } from "./menu.ts";
+import { createOrderAccessRoutes } from "./order-access.ts";
 import { createApp, defaultRoutes, installShutdown } from "./http.ts";
 import { schemaReady } from "./schema-readiness.ts";
 
@@ -33,6 +34,7 @@ const auth = createAdminAuth(database);
 const routes = defaultRoutes(ready);
 for (const [key, handler] of auth.routes) routes.set(key, handler);
 for (const [key, handler] of createMenuRoutes(database)) routes.set(key, handler);
+for (const [key, handler] of createOrderAccessRoutes(database)) routes.set(key, handler);
 const server = createApp(routes, auth.authorize);
 server.once("error", () => {
   console.error("Server failed to start");
