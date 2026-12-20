@@ -141,3 +141,11 @@ The database uses `prevent_destroy` and RDS deletion protection. Secret resource
 The VPC connector routes App Runner outbound traffic through private subnets. Check the Secrets Manager, ECR API, ECR registry and CloudWatch Logs interface endpoints and the S3 gateway endpoint before diagnosing connectivity. The `/ready` endpoint confirms a database response, while `/` is a liveness response. Cost, capacity, backup retention, recovery objectives, and availability settings such as `db_multi_az` require environment-specific review.
 
 Data retention and privacy requirements (e.g. UK GDPR) need to be confirmed separately.
+
+## Administrator authentication
+
+Administrator sign-in is available at `POST /admin/api/sign-in`; sign-out is `POST /admin/api/sign-out`, and an authenticated administrator can create another administrator with `POST /admin/api/admins`. Requests and responses use JSON. There is no default administrator and no public registration route, so the first administrator must be provisioned through a separately authorized operational process.
+
+Passwords are stored as salted scrypt hashes. Sessions use opaque random cookie tokens; only SHA-256 token hashes are stored in PostgreSQL. The cookie is scoped to `/admin` and uses `HttpOnly`, `Secure`, and `SameSite=Strict`. State-changing admin requests require the `x-csrf-token` returned by sign-in. All `/admin` paths except the sign-in endpoint are authenticated before route dispatch.
+
+Failed sign-ins are keyed by normalized email only. Five failures trigger a 15-minute lock. On failed sign-in the application removes attempts older than 24 hours only when no lock remains active; successful sign-in removes expired sessions. Apply `db/migrations/003_admin_auth.sql` after the existing migrations and run `db/tests/admin_auth_test.sql` against a scratch PostgreSQL database.
