@@ -159,3 +159,11 @@ Set `ADMIN_EMAIL` to the administrator's email address. Create a Secrets Manager
 Running the command requires the database migrations to be applied and the application database role to have permission to create administrator records. An existing administrator with the same normalized email is reported as already provisioned; if another administrator exists, sign in and create any further administrators through the administrator interface.
 
 Before this command can run in a deployed environment, an ECS run definition, IAM permission to read the administrator password secret, and runbook steps for running the command in AWS are still required.
+
+## Order status lookup
+
+Customers can check an order with `POST /api/orders/status`, sending a JSON object containing exactly `orderNumber` and `telephoneNumber`. The response on a match contains only the current order `status`. Order numbers are trimmed before lookup; telephone numbers are trimmed and otherwise matched to the stored contact number. Invalid requests receive a generic `400`, and an unknown order or telephone mismatch receives the same generic `404`.
+
+Failed lookups are rate-limited per trimmed order number. The database stores only the SHA-256 hex digest of that key: five failures lock it for 15 minutes, during which every request receives a generic `429`. Counts restart after the lock period, a successful lookup clears the key, and stale unlocked entries are removed during failed lookups while active locks are retained. Do not log submitted order numbers, telephone numbers, or key digests.
+
+Apply `db/migrations/004_order_lookup_limits.sql` after migration 003. Run `db/tests/order_lookup_limits_test.sql` on a scratch PostgreSQL database. The PostgreSQL 16 integration tests run when the ACP_TEST_PG variables are set.
