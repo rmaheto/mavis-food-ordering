@@ -51,7 +51,8 @@ class FakeAuthDatabase implements AuthDatabase {
       if (session === undefined || session.expires <= this.clock || !this.admins.some((admin) => admin.id === session.id && admin.is_active)) return [];
       return [{ admin_id: session.id, csrf_token: session.csrf }];
     }
-    if (sql.startsWith("DELETE FROM admin_auth_sessions WHERE token_hash")) { this.sessions.delete(String(values[0])); return []; }
+    if (sql.startsWith("DELETE FROM admin_auth_sessions WHERE token_hash")) { this.sessions.delete(String(values[0])); return [];
+    }
     if (sql.startsWith("INSERT INTO admin_users")) {
       const email = String(values[0]);
       if (this.admins.some((admin) => admin.email.toLowerCase() === email.toLowerCase())) {
@@ -173,7 +174,7 @@ test("admin JSON input rejects missing media type, unknown fields, invalid email
       { headers: { "content-type": "application/json" }, body: JSON.stringify({ email: "valid@example.com", password: "x".repeat(9000) }) },
     ];
     for (const input of inputs) {
-      const response = await fetch(`${base}/admin/api/sign-in`, { method: "POST", headers: input.headers, body: input.body });
+      const response = await fetch(`${base}/admin/api/sign-in`, { method: "POST", headers: input.headers as Record<string, string>, body: input.body });
       assert.equal(response.status, 401);
       const text = await response.text(); assert.equal(text, '{"error":"authentication_failed"}');
     }
