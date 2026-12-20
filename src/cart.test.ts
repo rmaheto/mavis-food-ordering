@@ -165,3 +165,13 @@ test("only the newest overlapping review refresh updates items, message and tota
     assert.ok([...elements.values()].some((node) => node.textContent === "Indicative total: £4.00"));
   } finally { await shutdown(server); }
 });
+
+test("cart review HTML receives the shared mobile page styles", async () => {
+  const { server, base } = await start(new FakeCartDatabase());
+  try {
+    const html = await (await fetch(`${base}/cart`)).text();
+    assert.match(html, /--page: #fffaf3/);
+    assert.match(html, /\.cart-row/);
+    assert.match(html, /:focus-visible/);
+  } finally { await shutdown(server); }
+});
