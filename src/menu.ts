@@ -33,8 +33,25 @@ const PAGE = `<!doctype html><html lang="en"><head><meta charset="utf-8"><meta n
 </script></body></html>`;
 function send(res: ServerResponse,status: number,value: unknown): void {res.writeHead(status,{"content-type":"application/json; charset=utf-8","cache-control":"no-store"});res.end(JSON.stringify(value))}
 function rec(value: unknown): Record<string,unknown> {return typeof value==="object"&&value!==null?value as Record<string,unknown>:{};}
-async function body(req: IncomingMessage): Promise<Record<string,unknown>|undefined> {const chunks: Buffer[]=[];let size=0;for await(const chunk of req){const part=Buffer.isBuffer(chunk)?chunk:Buffer.from(chunk as Uint8Array);size+=part.length;if(size>16384)return;chunks.push(part)}try{const value=JSON.parse(Buffer.concat(chunks).toString());return typeof value==="object"&&value!==null&&!Array.isArray(value)?value:undefined}catch{return}}
-function str(value: unknown,max: number,required=false): string|undefined {if(typeof value!==="string")return;const text=value.trim();return text.length<=max&&(!required||text.length>0)?text:undefined}
+async function body(req: IncomingMessage): Promise<Record<string, unknown> | undefined> {
+  const chunks: Buffer[] = [];
+  let size = 0;
+  for await (const chunk of req) {
+    const part = Buffer.isBuffer(chunk) ? chunk : Buffer.from(chunk as Uint8Array);
+    size += part.length;
+    if (size > 16384) return;
+    chunks.push(part);
+  }
+  try {
+    const value: unknown = JSON.parse(Buffer.concat(chunks).toString());
+    return typeof value === "object" && value !== null && !Array.isArray(value)
+      ? value as Record<string, unknown>
+      : undefined;
+  } catch {
+    return;
+  }
+}
+function str(value: unknown,max: number,required=false): string|undefined {if(typeof value!=="string")return;const text=value.trim();return text.length<=max&&(!required||text.length>0)?text:undefined}
 function validId(value: unknown): string|undefined {if(typeof value!=="string"&&typeof value!=="number")return;const id=String(value);return /^[1-9][0-9]{0,18}$/.test(id)?id:undefined}
 export function poundsToPence(value: unknown): number|undefined {if(typeof value!=="string"&&typeof value!=="number")return;const text=String(value).trim();if(!/^(?:0|[1-9][0-9]{0,6})(?:\.[0-9]{1,2})?$/.test(text))return;const [pounds,fraction=""]=text.split("."),amount=Number(pounds)*100+Number((fraction+"00").slice(0,2));return Number.isSafeInteger(amount)?amount:undefined}
 async function getMenu(database: MenuDatabase,res: ServerResponse): Promise<void> {const [categories,items]=await Promise.all([database.queryRows("SELECT id, name, sort_order FROM categories ORDER BY sort_order, id"),database.queryRows("SELECT m.id, m.category_id, m.name, m.description, m.ingredients, m.price_pence, m.is_available, m.image_ref, m.thumbnail_ref, c.name AS category_name FROM menu_items m LEFT JOIN categories c ON c.id = m.category_id ORDER BY c.sort_order NULLS LAST, c.id NULLS LAST, m.name, m.id")]);send(res,200,{categories:categories.map(value=>{const row=rec(value);return{id:String(row.id),name:row.name,sortOrder:row.sort_order}}),items:items.map(value=>{const row=rec(value);return{id:String(row.id),categoryId:row.category_id===null?null:String(row.category_id),categoryName:row.category_name??"Uncategorised",name:row.name,description:row.description,ingredients:row.ingredients,pricePence:row.price_pence,available:row.is_available,imageRef:row.image_ref,thumbnailRef:row.thumbnail_ref}})})}
