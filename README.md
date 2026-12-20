@@ -166,4 +166,4 @@ Customers can check an order with `POST /api/orders/status`, sending a JSON obje
 
 Failed lookups are rate-limited per trimmed order number. The database stores only the SHA-256 hex digest of that key: five failures lock it for 15 minutes, during which every request receives a generic `429`. Counts restart after the lock period, a successful lookup clears the key, and stale unlocked entries are removed during failed lookups while active locks are retained. Do not log submitted order numbers, telephone numbers, or key digests.
 
-Apply `db/migrations/004_order_lookup_limits.sql` after migration 003. Run `db/tests/order_lookup_limits_test.sql` on a scratch PostgreSQL database. The PostgreSQL 16 integration test can be enabled with `ORDER_LOOKUP_TEST_DATABASE_URL` pointing to a disposable PostgreSQL 16 database.
+Apply `db/migrations/004_order_lookup_limits.sql` after migration 003. Run `db/tests/order_lookup_limits_test.sql` on a scratch PostgreSQL database. The PostgreSQL 16 integration tests run when the ACP_TEST_PG variables are set.

@@ -25,6 +25,8 @@ interface LookupBody {
   telephoneNumber: string;
 }
 
+type JsonReadResult = { kind: "oversized" } | { kind: "parsed"; value: unknown | undefined };
+
 function asRecord(value: unknown): Record<string, unknown> | undefined {
   return typeof value === "object" && value !== null && !Array.isArray(value)
     ? value as Record<string, unknown>
@@ -36,24 +38,25 @@ function sendJson(res: ServerResponse, status: number, body: unknown): void {
   res.end(JSON.stringify(body));
 }
 
-async function readJson(req: IncomingMessage): Promise<unknown | undefined> {
+async function readJson(req: IncomingMessage): Promise<JsonReadResult> {
   const chunks: Buffer[] = [];
   let length = 0;
-  let tooLarge = false;
-  for await (const chunk of req) {
-    const bytes = Buffer.isBuffer(chunk) ? chunk : Buffer.from(chunk as Uint8Array);
+  const iterator = req[Symbol.asyncIterator]();
+  while (true) {
+    const item = await iterator.next();
+    if (item.done) break;
+    const bytes = Buffer.isBuffer(item.value) ? item.value : Buffer.from(item.value as Uint8Array);
     length += bytes.length;
     if (length > BODY_LIMIT) {
-      tooLarge = true;
-    } else {
-      chunks.push(bytes);
+      req.pause();
+      return { kind: "oversized" };
     }
+    chunks.push(bytes);
   }
-  if (tooLarge) return undefined;
   try {
-    return JSON.parse(Buffer.concat(chunks).toString("utf8")) as unknown;
+    return { kind: "parsed", value: JSON.parse(Buffer.concat(chunks).toString("utf8")) as unknown };
   } catch {
-    return undefined;
+    return { kind: "parsed", value: undefined };
   }
 }
 
@@ -75,52 +78,42 @@ function isJson(req: IncomingMessage): boolean {
   return typeof header === "string" && /^application\/json(?:\s*;\s*charset=utf-8)?\s*$/i.test(header);
 }
 
-function activeLock(value: unknown, now: number): boolean {
-  const record = asRecord(value);
-  if (record === undefined || record["locked_until"] === null || record["locked_until"] === undefined) return false;
-  const lockedUntil = record["locked_until"];
-  const timestamp = lockedUntil instanceof Date
-    ? lockedUntil.getTime()
-    : typeof lockedUntil === "string" ? Date.parse(lockedUntil) : Number.NaN;
-  return Number.isFinite(timestamp) && timestamp > now;
-}
-
 export function orderNumberDigest(orderNumber: string): string {
   return createHash("sha256").update(orderNumber.trim(), "utf8").digest("hex");
 }
 
-async function recordFailure(database: OrderAccessDatabase, digest: string): Promise<void> {
+async function recordAttempt(database: OrderAccessDatabase, digest: string): Promise<boolean> {
   await database.queryRows(
     "DELETE FROM order_lookup_attempts WHERE updated_at < now() - ($1 * interval '1 hour') AND (locked_until IS NULL OR locked_until <= now())",
     [RETENTION_HOURS],
   );
-  await database.queryRows(
-    "INSERT INTO order_lookup_attempts (order_key_hash, failure_count, last_failed_at, locked_until, updated_at) VALUES ($1, 1, now(), NULL, now()) ON CONFLICT (order_key_hash) DO UPDATE SET failure_count = CASE WHEN order_lookup_attempts.last_failed_at < now() - ($2 * interval '1 minute') THEN 1 ELSE order_lookup_attempts.failure_count + 1 END, last_failed_at = now(), locked_until = CASE WHEN (CASE WHEN order_lookup_attempts.last_failed_at < now() - ($2 * interval '1 minute') THEN 1 ELSE order_lookup_attempts.failure_count + 1 END) >= 5 THEN now() + ($2 * interval '1 minute') ELSE NULL END, updated_at = now()",
+  const [result] = await database.queryRows(
+    "INSERT INTO order_lookup_attempts (order_key_hash, failure_count, last_failed_at, locked_until, updated_at) VALUES ($1, 1, now(), NULL, now()) ON CONFLICT (order_key_hash) DO UPDATE SET failure_count = CASE WHEN order_lookup_attempts.last_failed_at < now() - ($2 * interval '1 minute') THEN 1 ELSE order_lookup_attempts.failure_count + 1 END, last_failed_at = now(), locked_until = CASE WHEN (CASE WHEN order_lookup_attempts.last_failed_at < now() - ($2 * interval '1 minute') THEN 1 ELSE order_lookup_attempts.failure_count + 1 END) >= 5 THEN now() + ($2 * interval '1 minute') ELSE NULL END, updated_at = now() RETURNING COALESCE(locked_until > now(), false) AS locked",
     [digest, LOCK_MINUTES],
   );
+  return asRecord(result)?.["locked"] === true;
 }
 
-export function createOrderAccess(
-  database: OrderAccessDatabase,
-  now: () => number = Date.now,
-): OrderAccess {
+export function createOrderAccess(database: OrderAccessDatabase): OrderAccess {
   const route: Handler = async (req, res) => {
     if (!isJson(req)) {
       sendJson(res, 400, INVALID_REQUEST);
       return;
     }
-    const body = validBody(await readJson(req));
+    const parsed = await readJson(req);
+    if (parsed.kind === "oversized") {
+      res.writeHead(400, { "content-type": "application/json", connection: "close" });
+      res.end(JSON.stringify(INVALID_REQUEST));
+      return;
+    }
+    const body = validBody(parsed.value);
     if (body === undefined) {
       sendJson(res, 400, INVALID_REQUEST);
       return;
     }
 
     const digest = orderNumberDigest(body.orderNumber);
-    const [attempt] = await database.queryRows(
-      "SELECT locked_until FROM order_lookup_attempts WHERE order_key_hash = $1",
-      [digest],
-    );
-    if (activeLock(attempt, now())) {
+    if (await recordAttempt(database, digest)) {
       sendJson(res, 429, RATE_LIMITED);
       return;
     }
@@ -131,7 +124,6 @@ export function createOrderAccess(
     );
     const order = asRecord(orderValue);
     if (typeof order?.["status"] !== "string") {
-      await recordFailure(database, digest);
       sendJson(res, 404, NOT_FOUND);
       return;
     }
