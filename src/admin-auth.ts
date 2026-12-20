@@ -15,35 +15,24 @@ const DUMMY_SALT = Buffer.from("4d3c2b1a0f9e8d7c6b5a493827161504", "hex");
 const DUMMY_KEY = Buffer.from("9f2d5c7a1b3e4f608192a3b4c5d6e7f8091a2b3c4d5e6f708192a3b4c5d6e7f8091a2b3c4d5e6f708192a3b4c5d6e7f8091a2b3c4d5e6f708192a3b4c5d6e7f8", "hex");
 
 export type PasswordDeriver = (password: string, salt: Buffer, keyLength: number) => Promise<Buffer>;
+const derivePassword: PasswordDeriver = async (password, salt, keyLength) => await scrypt(password, salt, keyLength) as Buffer;
 
-const derivePassword: PasswordDeriver = async (password, salt, keyLength) =>
-  await scrypt(password, salt, keyLength) as Buffer;
-
-export interface AuthDatabase {
-  queryRows(text: string, values?: readonly unknown[]): Promise<unknown[]>;
-}
-
-export interface AdminAuth {
-  readonly routes: Routes;
-  authorize(req: IncomingMessage, res: ServerResponse): Promise<boolean>;
-}
+export interface AuthDatabase { queryRows(text: string, values?: readonly unknown[]): Promise<unknown[]> }
+export interface AdminAuth { readonly routes: Routes; authorize(req: IncomingMessage, res: ServerResponse): Promise<boolean> }
 
 function sendJson(res: ServerResponse, status: number, body: unknown, headers: Record<string, string> = {}): void {
   res.writeHead(status, { "content-type": "application/json", ...headers });
   res.end(JSON.stringify(body));
 }
-
 function asRecord(value: unknown): Record<string, unknown> | undefined {
-  return typeof value === "object" && value !== null ? value as Record<string, unknown> : undefined;
+  return typeof value === "object" && value !== null && !Array.isArray(value) ? value as Record<string, unknown> : undefined;
 }
-
-function normalizeEmail(email: string): string {
-  return email.trim().toLowerCase();
+function exactKeys(body: Record<string, unknown>, keys: readonly string[]): boolean {
+  const actual = Object.keys(body);
+  return actual.length === keys.length && keys.every((key) => Object.hasOwn(body, key));
 }
-
-export function hashSessionToken(token: string): string {
-  return createHash("sha256").update(token).digest("hex");
-}
+function normalizeEmail(email: string): string { return email.trim().toLowerCase(); }
+export function hashSessionToken(token: string): string { return createHash("sha256").update(token).digest("hex"); }
 
 export async function createPasswordHash(password: string): Promise<string> {
   const salt = randomBytes(16);
@@ -68,28 +57,20 @@ async function verifyPassword(password: string, encoded: unknown, derive: Passwo
           salt = parsedSalt;
           expected = parsedExpected;
         }
-      } catch {
-        // Invalid encodings use the same dummy derivation as a missing hash.
-      }
+      } catch { /* Invalid encodings use the same dummy derivation as a missing hash. */ }
     }
   }
-
   if (salt === undefined || expected === undefined) {
     try {
       const actual = await derive(password, DUMMY_SALT, DUMMY_KEY.length);
       if (actual.length === DUMMY_KEY.length) timingSafeEqual(actual, DUMMY_KEY);
-    } catch {
-      // A derivation failure still results in the generic authentication failure.
-    }
+    } catch { /* A derivation failure still results in the generic authentication failure. */ }
     return false;
   }
-
   try {
     const actual = await derive(password, salt, expected.length);
-    return timingSafeEqual(actual, expected);
-  } catch {
-    return false;
-  }
+    return actual.length === expected.length && timingSafeEqual(actual, expected);
+  } catch { return false; }
 }
 
 function cookieValue(req: IncomingMessage): string | undefined {
@@ -105,6 +86,10 @@ function cookieValue(req: IncomingMessage): string | undefined {
 }
 
 async function readJson(req: IncomingMessage): Promise<Record<string, unknown> | undefined> {
+  const contentType = req.headers["content-type"];
+  if (typeof contentType !== "string" || !/^application\/json(?:\s*;\s*charset=utf-8)?$/i.test(contentType.trim())) return undefined;
+  const declaredLength = req.headers["content-length"];
+  if (declaredLength !== undefined && (!/^\d+$/.test(declaredLength) || Number(declaredLength) > 8192)) return undefined;
   const chunks: Buffer[] = [];
   let length = 0;
   for await (const chunk of req) {
@@ -113,103 +98,70 @@ async function readJson(req: IncomingMessage): Promise<Record<string, unknown> |
     if (length > 8192) return undefined;
     chunks.push(bytes);
   }
-  try {
-    return asRecord(JSON.parse(Buffer.concat(chunks).toString("utf8")));
-  } catch {
-    return undefined;
-  }
+  try { return asRecord(JSON.parse(Buffer.concat(chunks).toString("utf8"))); }
+  catch { return undefined; }
 }
-
 function validEmail(value: unknown): value is string {
-  return typeof value === "string" && value.trim().length > 0 && value.trim().length <= 320;
+  if (typeof value !== "string") return false;
+  const normalized = value.trim();
+  return normalized.length > 0 && normalized.length <= 320 && /^[^\s@]+@[^\s@]+\.[^\s@]+$/.test(normalized);
 }
-
-function changing(method: string | undefined): boolean {
-  return method !== "GET" && method !== "HEAD" && method !== "OPTIONS";
-}
+function changing(method: string | undefined): boolean { return method !== "GET" && method !== "HEAD" && method !== "OPTIONS"; }
 
 export function createAdminAuth(database: AuthDatabase, now: () => number = Date.now, derive: PasswordDeriver = derivePassword): AdminAuth {
   const routes: Routes = new Map();
-
   const signIn: Handler = async (req, res) => {
     const body = await readJson(req);
-    if (body === undefined || !validEmail(body["email"]) || typeof body["password"] !== "string" || body["password"].length > 1024) {
-      sendJson(res, 401, GENERIC_FAILURE);
-      return;
+    if (body === undefined || !exactKeys(body, ["email", "password"]) || !validEmail(body["email"])
+      || typeof body["password"] !== "string" || body["password"].length === 0 || body["password"].length > 1024) {
+      sendJson(res, 401, GENERIC_FAILURE); return;
     }
     const email = normalizeEmail(body["email"]);
     const [attemptValue] = await database.queryRows(
-      "SELECT failure_count, last_failed_at, locked_until FROM admin_auth_attempts WHERE normalized_email = $1",
-      [email],
+      "SELECT failure_count, last_failed_at, locked_until FROM admin_auth_attempts WHERE normalized_email = $1", [email],
     );
     const attempt = asRecord(attemptValue);
     const until = attempt?.["locked_until"];
     const locked = until instanceof Date && until.getTime() > now();
-    const [adminValue] = await database.queryRows(
-      "SELECT id, password_hash, is_active FROM admin_users WHERE lower(email) = $1",
-      [email],
-    );
+    const [adminValue] = await database.queryRows("SELECT id, password_hash, is_active FROM admin_users WHERE lower(email) = $1", [email]);
     const admin = asRecord(adminValue);
     const correct = await verifyPassword(body["password"], admin?.["password_hash"], derive);
-
     if (locked || admin === undefined || admin["is_active"] !== true || !correct) {
       await database.queryRows(
-        "DELETE FROM admin_auth_attempts WHERE updated_at < now() - ($1 * interval '1 hour') AND (locked_until IS NULL OR locked_until <= now())",
-        [ATTEMPT_RETENTION_HOURS],
+        "DELETE FROM admin_auth_attempts WHERE updated_at < now() - ($1 * interval '1 hour') AND (locked_until IS NULL OR locked_until <= now())", [ATTEMPT_RETENTION_HOURS],
       );
-      if (!locked) {
-        await database.queryRows(
-          "INSERT INTO admin_auth_attempts (normalized_email, failure_count, last_failed_at, locked_until, updated_at) VALUES ($1, 1, now(), NULL, now()) ON CONFLICT (normalized_email) DO UPDATE SET failure_count = CASE WHEN admin_auth_attempts.last_failed_at < now() - ($2 * interval '1 minute') THEN 1 ELSE admin_auth_attempts.failure_count + 1 END, last_failed_at = now(), locked_until = CASE WHEN (CASE WHEN admin_auth_attempts.last_failed_at < now() - ($2 * interval '1 minute') THEN 1 ELSE admin_auth_attempts.failure_count + 1 END) >= 5 THEN now() + ($2 * interval '1 minute') ELSE NULL END, updated_at = now()",
-          [email, LOCK_MINUTES],
-        );
-      }
-      sendJson(res, 401, GENERIC_FAILURE);
-      return;
+      if (!locked) await database.queryRows(
+        "INSERT INTO admin_auth_attempts (normalized_email, failure_count, last_failed_at, locked_until, updated_at) VALUES ($1, 1, now(), NULL, now()) ON CONFLICT (normalized_email) DO UPDATE SET failure_count = CASE WHEN admin_auth_attempts.last_failed_at < now() - ($2 * interval '1 minute') THEN 1 ELSE admin_auth_attempts.failure_count + 1 END, last_failed_at = now(), locked_until = CASE WHEN (CASE WHEN admin_auth_attempts.last_failed_at < now() - ($2 * interval '1 minute') THEN 1 ELSE admin_auth_attempts.failure_count + 1 END) >= 5 THEN now() + ($2 * interval '1 minute') ELSE NULL END, updated_at = now()", [email, LOCK_MINUTES],
+      );
+      sendJson(res, 401, GENERIC_FAILURE); return;
     }
-
     await database.queryRows("DELETE FROM admin_auth_attempts WHERE normalized_email = $1", [email]);
     await database.queryRows("DELETE FROM admin_auth_sessions WHERE expires_at <= now()", []);
     const token = randomBytes(32).toString("base64url");
     const csrf = randomBytes(32).toString("base64url");
     const expiresAt = new Date(now() + SESSION_LIFETIME_MS);
-    await database.queryRows(
-      "INSERT INTO admin_auth_sessions (token_hash, admin_id, csrf_token, expires_at) VALUES ($1, $2, $3, $4)",
-      [hashSessionToken(token), admin["id"], csrf, expiresAt],
-    );
+    await database.queryRows("INSERT INTO admin_auth_sessions (token_hash, admin_id, csrf_token, expires_at) VALUES ($1, $2, $3, $4)", [hashSessionToken(token), admin["id"], csrf, expiresAt]);
     sendJson(res, 200, { csrfToken: csrf }, {
       "set-cookie": `${SESSION_COOKIE}=${token}; Path=/admin; HttpOnly; Secure; SameSite=Strict; Max-Age=${SESSION_LIFETIME_MS / 1000}`,
     });
   };
-
   const signOut: Handler = async (req, res) => {
     const token = cookieValue(req);
-    if (token !== undefined) {
-      await database.queryRows("DELETE FROM admin_auth_sessions WHERE token_hash = $1", [hashSessionToken(token)]);
-    }
-    sendJson(res, 200, { status: "signed_out" }, {
-      "set-cookie": `${SESSION_COOKIE}=; Path=/admin; HttpOnly; Secure; SameSite=Strict; Max-Age=0`,
-    });
+    if (token !== undefined) await database.queryRows("DELETE FROM admin_auth_sessions WHERE token_hash = $1", [hashSessionToken(token)]);
+    sendJson(res, 200, { status: "signed_out" }, { "set-cookie": `${SESSION_COOKIE}=; Path=/admin; HttpOnly; Secure; SameSite=Strict; Max-Age=0` });
   };
-
   const createAdmin: Handler = async (req, res) => {
     const body = await readJson(req);
-    if (body === undefined || !validEmail(body["email"]) || typeof body["password"] !== "string" || body["password"].length < 12 || body["password"].length > 1024) {
-      sendJson(res, 400, { error: "invalid_request" });
-      return;
+    if (body === undefined || !exactKeys(body, ["email", "password"]) || !validEmail(body["email"])
+      || typeof body["password"] !== "string" || body["password"].length < 12 || body["password"].length > 1024) {
+      sendJson(res, 400, { error: "invalid_request" }); return;
     }
     const email = normalizeEmail(body["email"]);
     const passwordHash = await createPasswordHash(body["password"]);
-    const inserted = await database.queryRows(
-      "INSERT INTO admin_users (email, password_hash) VALUES ($1, $2) ON CONFLICT (lower(email)) DO NOTHING RETURNING id",
-      [email, passwordHash],
-    );
-    if (inserted.length === 0) {
-      sendJson(res, 409, { error: "conflict" });
-      return;
-    }
+    const inserted = await database.queryRows("INSERT INTO admin_users (email, password_hash) VALUES ($1, $2) ON CONFLICT (lower(email)) DO NOTHING RETURNING id", [email, passwordHash]);
+    if (inserted.length === 0) { sendJson(res, 409, { error: "conflict" }); return; }
     sendJson(res, 201, { status: "created" });
   };
-
   routes.set(routeKey("POST", SIGN_IN_PATH), signIn);
   routes.set(routeKey("POST", "/admin/api/sign-out"), signOut);
   routes.set(routeKey("POST", "/admin/api/admins"), createAdmin);
@@ -218,33 +170,19 @@ export function createAdminAuth(database: AuthDatabase, now: () => number = Date
     const path = (req.url ?? "/").split("?")[0] ?? "/";
     if (path === SIGN_IN_PATH || !(path === "/admin" || path.startsWith("/admin/"))) return true;
     const token = cookieValue(req);
-    if (token === undefined) {
-      sendJson(res, 401, GENERIC_FAILURE);
-      return false;
-    }
+    if (token === undefined) { sendJson(res, 401, GENERIC_FAILURE); return false; }
     const [sessionValue] = await database.queryRows(
-      "SELECT s.admin_id, s.csrf_token FROM admin_auth_sessions s JOIN admin_users a ON a.id = s.admin_id WHERE s.token_hash = $1 AND s.expires_at > now() AND a.is_active = true",
-      [hashSessionToken(token)],
+      "SELECT s.admin_id, s.csrf_token FROM admin_auth_sessions s JOIN admin_users a ON a.id = s.admin_id WHERE s.token_hash = $1 AND s.expires_at > now() AND a.is_active = true", [hashSessionToken(token)],
     );
     const session = asRecord(sessionValue);
-    if (session === undefined || typeof session["csrf_token"] !== "string") {
-      sendJson(res, 401, GENERIC_FAILURE);
-      return false;
-    }
+    if (session === undefined || typeof session["csrf_token"] !== "string") { sendJson(res, 401, GENERIC_FAILURE); return false; }
     if (changing(req.method)) {
       const csrf = req.headers["x-csrf-token"];
-      if (typeof csrf !== "string" || csrf.length > 256 || csrf !== session["csrf_token"]) {
-        sendJson(res, 403, { error: "forbidden" });
-        return false;
-      }
+      if (typeof csrf !== "string" || csrf.length > 256 || csrf !== session["csrf_token"]) { sendJson(res, 403, { error: "forbidden" }); return false; }
     }
     return true;
   };
-
   return { routes, authorize };
 }
 
-export const authenticationPolicy = {
-  lockMinutes: LOCK_MINUTES,
-  attemptRetentionHours: ATTEMPT_RETENTION_HOURS,
-};
+export const authenticationPolicy = { lockMinutes: LOCK_MINUTES, attemptRetentionHours: ATTEMPT_RETENTION_HOURS };
