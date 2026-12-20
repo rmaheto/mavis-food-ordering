@@ -2,7 +2,7 @@ import test from "node:test";
 import assert from "node:assert/strict";
 import type { AddressInfo } from "node:net";
 import { createAdminAuth, createPasswordHash, hashSessionToken } from "./admin-auth.ts";
-import type { AuthDatabase } from "./admin-auth.ts";
+import type { AuthDatabase, PasswordDeriver } from "./admin-auth.ts";
 import { createApp, defaultRoutes, shutdown } from "./http.ts";
 import type { Routes } from "./http.ts";
 
@@ -72,8 +72,8 @@ class FakeAuthDatabase implements AuthDatabase {
   }
 }
 
-async function start(db: FakeAuthDatabase, extra?: (routes: Routes) => void) {
-  const auth = createAdminAuth(db, () => db.clock);
+async function start(db: FakeAuthDatabase, extra?: (routes: Routes) => void, derive?: PasswordDeriver) {
+  const auth = createAdminAuth(db, () => db.clock, derive);
   const routes = defaultRoutes();
   for (const [key, handler] of auth.routes) routes.set(key, handler);
   routes.set("GET /admin/orders", (_req, res) => { res.writeHead(200); res.end("orders"); });
@@ -102,6 +102,25 @@ test("scrypt hashes use independent salts and are never plaintext", async () => 
   assert.match(first, /^scrypt\$/);
   assert.notEqual(first, second);
   assert.ok(!first.includes("secret-password"));
+});
+
+test("failed sign-ins derive once for unknown and known administrator emails", async () => {
+  const db = new FakeAuthDatabase();
+  await addAdmin(db);
+  let derivations = 0;
+  const derive: PasswordDeriver = async (_password, _salt, keyLength) => {
+    derivations += 1;
+    return Buffer.alloc(keyLength);
+  };
+  const { server, base } = await start(db, undefined, derive);
+  try {
+    assert.equal((await failedSignIn(base, "unknown@example.com")).status, 401);
+    assert.equal(derivations, 1);
+    assert.equal((await failedSignIn(base, "mavis@example.com")).status, 401);
+    assert.equal(derivations, 2);
+  } finally {
+    await shutdown(server);
+  }
 });
 
 test("admin path is refused before dispatch; sign-in failures are generic and email-keyed", async () => {

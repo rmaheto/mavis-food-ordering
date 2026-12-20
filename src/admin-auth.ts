@@ -11,6 +11,13 @@ const ATTEMPT_RETENTION_HOURS = 24;
 const SESSION_COOKIE = "admin_session";
 const SIGN_IN_PATH = "/admin/api/sign-in";
 const GENERIC_FAILURE = { error: "authentication_failed" };
+const DUMMY_SALT = Buffer.from("4d3c2b1a0f9e8d7c6b5a493827161504", "hex");
+const DUMMY_KEY = Buffer.from("9f2d5c7a1b3e4f608192a3b4c5d6e7f8091a2b3c4d5e6f708192a3b4c5d6e7f8091a2b3c4d5e6f708192a3b4c5d6e7f8091a2b3c4d5e6f708192a3b4c5d6e7f8", "hex");
+
+export type PasswordDeriver = (password: string, salt: Buffer, keyLength: number) => Promise<Buffer>;
+
+const derivePassword: PasswordDeriver = async (password, salt, keyLength) =>
+  await scrypt(password, salt, keyLength) as Buffer;
 
 export interface AuthDatabase {
   queryRows(text: string, values?: readonly unknown[]): Promise<unknown[]>;
@@ -44,15 +51,41 @@ export async function createPasswordHash(password: string): Promise<string> {
   return `scrypt$${salt.toString("base64url")}$${derived.toString("base64url")}`;
 }
 
-async function verifyPassword(password: string, encoded: unknown): Promise<boolean> {
-  if (typeof encoded !== "string") return false;
-  const pieces = encoded.split("$");
-  if (pieces.length !== 3 || pieces[0] !== "scrypt") return false;
+async function verifyPassword(password: string, encoded: unknown, derive: PasswordDeriver): Promise<boolean> {
+  let salt: Buffer | undefined;
+  let expected: Buffer | undefined;
+  if (typeof encoded === "string") {
+    const pieces = encoded.split("$");
+    if (pieces.length === 3 && pieces[0] === "scrypt") {
+      const saltText = pieces[1] ?? "";
+      const expectedText = pieces[2] ?? "";
+      try {
+        const parsedSalt = Buffer.from(saltText, "base64url");
+        const parsedExpected = Buffer.from(expectedText, "base64url");
+        if (/^[A-Za-z0-9_-]+$/.test(saltText) && /^[A-Za-z0-9_-]+$/.test(expectedText)
+          && parsedSalt.length === 16 && parsedExpected.length === 64
+          && parsedSalt.toString("base64url") === saltText && parsedExpected.toString("base64url") === expectedText) {
+          salt = parsedSalt;
+          expected = parsedExpected;
+        }
+      } catch {
+        // Invalid encodings use the same dummy derivation as a missing hash.
+      }
+    }
+  }
+
+  if (salt === undefined || expected === undefined) {
+    try {
+      const actual = await derive(password, DUMMY_SALT, DUMMY_KEY.length);
+      if (actual.length === DUMMY_KEY.length) timingSafeEqual(actual, DUMMY_KEY);
+    } catch {
+      // A derivation failure still results in the generic authentication failure.
+    }
+    return false;
+  }
+
   try {
-    const salt = Buffer.from(pieces[1] ?? "", "base64url");
-    const expected = Buffer.from(pieces[2] ?? "", "base64url");
-    if (salt.length !== 16 || expected.length !== 64) return false;
-    const actual = await scrypt(password, salt, expected.length) as Buffer;
+    const actual = await derive(password, salt, expected.length);
     return timingSafeEqual(actual, expected);
   } catch {
     return false;
@@ -95,7 +128,7 @@ function changing(method: string | undefined): boolean {
   return method !== "GET" && method !== "HEAD" && method !== "OPTIONS";
 }
 
-export function createAdminAuth(database: AuthDatabase, now: () => number = Date.now): AdminAuth {
+export function createAdminAuth(database: AuthDatabase, now: () => number = Date.now, derive: PasswordDeriver = derivePassword): AdminAuth {
   const routes: Routes = new Map();
 
   const signIn: Handler = async (req, res) => {
@@ -117,7 +150,7 @@ export function createAdminAuth(database: AuthDatabase, now: () => number = Date
       [email],
     );
     const admin = asRecord(adminValue);
-    const correct = await verifyPassword(body["password"], admin?.["password_hash"]);
+    const correct = await verifyPassword(body["password"], admin?.["password_hash"], derive);
 
     if (locked || admin === undefined || admin["is_active"] !== true || !correct) {
       await database.queryRows(
