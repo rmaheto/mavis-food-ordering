@@ -3,6 +3,7 @@ import assert from "node:assert/strict";
 import type { AddressInfo } from "node:net";
 import sharp from "sharp";
 import { createApp, shutdown } from "./http.ts";
+import { createAdminAuth, hashSessionToken } from "./admin-auth.ts";
 import { createImageUploadRoutes, IMAGE_UPLOAD_PATH, MAX_IMAGE_BYTES, readBounded, processImage, type ImageDatabase, type ImageStorage } from "./image-upload.ts";
 
 const png = async () => sharp({ create: { width: 8, height: 6, channels: 3, background: { r: 20, g: 80, b: 140 } } }).png().toBuffer();
@@ -54,7 +55,7 @@ test("stores both generated JPEG objects before updating references and removes 
   const base = `http://127.0.0.1:${(server.address() as AddressInfo).port}`;
   try {
     const part = multipart("7", await png());
-    const response = await fetch(`${base}${IMAGE_UPLOAD_PATH}`, { method: "POST", headers: { "content-type": `multipart/form-data; boundary=${part.boundary}` }, body: part.body });
+    const response = await fetch(`${base}${IMAGE_UPLOAD_PATH}`, { method: "POST", headers: { "content-type": `multipart/form-data; boundary=${part.boundary}` }, body: new Uint8Array(part.body) });
     assert.equal(response.status, 200);
     const json = await response.json() as { imageRef: string; thumbnailRef: string };
     assert.match(json.imageRef, /^menu\/[0-9a-f-]{36}\.jpg$/);
@@ -72,7 +73,7 @@ test("cleans up new objects after a database failure and gives a safe message", 
   await new Promise<void>(resolve => server.listen(0, "127.0.0.1", resolve));
   try {
     const part = multipart("7", await png());
-    const response = await fetch(`http://127.0.0.1:${(server.address() as AddressInfo).port}${IMAGE_UPLOAD_PATH}`, { method: "POST", headers: { "content-type": `multipart/form-data; boundary=${part.boundary}` }, body: part.body });
+    const response = await fetch(`http://127.0.0.1:${(server.address() as AddressInfo).port}${IMAGE_UPLOAD_PATH}`, { method: "POST", headers: { "content-type": `multipart/form-data; boundary=${part.boundary}` }, body: new Uint8Array(part.body) });
     assert.equal(response.status, 500);
     const result = await response.text();
     assert.match(result, /image could not be saved/);
@@ -118,11 +119,29 @@ test("storage failure removes new objects and leaves item references untouched",
   await new Promise<void>(resolve => server.listen(0, "127.0.0.1", resolve));
   try {
     const part = multipart("7", await png());
-    const response = await fetch(`http://127.0.0.1:${(server.address() as AddressInfo).port}${IMAGE_UPLOAD_PATH}`, { method: "POST", headers: { "content-type": `multipart/form-data; boundary=${part.boundary}` }, body: part.body });
+    const response = await fetch(`http://127.0.0.1:${(server.address() as AddressInfo).port}${IMAGE_UPLOAD_PATH}`, { method: "POST", headers: { "content-type": `multipart/form-data; boundary=${part.boundary}` }, body: new Uint8Array(part.body) });
     assert.equal(response.status, 500);
     assert.match(await response.text(), /image could not be saved/);
     assert.deepEqual(events.slice(0, 2), ["original", "thumbnail"]);
     assert.ok(events.includes("remove original") && events.includes("remove thumbnail"));
     assert.equal(events.includes("update"), false);
+  } finally { await shutdown(server); }
+});
+
+test("image upload refuses an unknown administrator session and an incorrect request token", async () => {
+  const validSession = "known-session-token";
+  const auth = createAdminAuth({ async queryRows(_sql, values = []) {
+    if (values[0] === hashSessionToken(validSession)) return [{ admin_id: 3, csrf_token: "known-csrf-token" }];
+    return [];
+  } });
+  const database: ImageDatabase = { async queryRows() { throw new Error("upload route should not run"); } };
+  const server = createApp(createImageUploadRoutes(database, "mavis-images", "eu-west-1", { async put() {}, async remove() {} }), auth.authorize);
+  await new Promise<void>(resolve => server.listen(0, "127.0.0.1", resolve));
+  const url = `http://127.0.0.1:${(server.address() as AddressInfo).port}${IMAGE_UPLOAD_PATH}`;
+  try {
+    const invalidSession = await fetch(url, { method: "POST", headers: { cookie: "admin_session=wrong-session", "x-csrf-token": "known-csrf-token" } });
+    assert.equal(invalidSession.status, 401);
+    const invalidToken = await fetch(url, { method: "POST", headers: { cookie: `admin_session=${validSession}`, "x-csrf-token": "wrong-token" } });
+    assert.equal(invalidToken.status, 403);
   } finally { await shutdown(server); }
 });
