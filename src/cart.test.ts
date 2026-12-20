@@ -165,3 +165,16 @@ test("only the newest overlapping review refresh updates items, message and tota
     assert.ok([...elements.values()].some((node) => node.textContent === "Indicative total: £4.00"));
   } finally { await shutdown(server); }
 });
+
+test("cart renders customer navigation and stackable narrow cart rows with unbroken readable prices", async () => {
+  const { server, base } = await start(new FakeCartDatabase());
+  try {
+    const html = await (await fetch(`${base}/cart`)).text();
+    assert.match(html, /<nav class="customer-nav" aria-label="Customer navigation">/);
+    assert.match(html, /<a href="\/menu">Menu<\/a>/);
+    assert.match(html, /<a href="\/cart" aria-current="page">Cart<\/a>/);
+    assert.match(html, /#items\.cart-list > li \{ grid-template-columns: minmax\(0, 1fr\); align-items: stretch; \}/);
+    assert.match(html, /#items\.cart-list > li > div:first-child strong, #items\.cart-list > li > div:first-child p[\s\S]*word-break: normal/);
+    assert.match(html, /#items\.cart-list > li > div:last-child \{ display: flex/);
+  } finally { await shutdown(server); }
+});
