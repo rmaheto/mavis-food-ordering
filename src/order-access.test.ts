@@ -54,8 +54,8 @@ class FakeDatabase implements OrderAccessDatabase {
   }
 }
 
-async function start(database: OrderAccessDatabase) {
-  const routes = new Map([["POST /api/orders/status", createOrderAccess(database).route]]);
+async function start(database: OrderAccessDatabase, now: () => number = Date.now) {
+  const routes = new Map([["POST /api/orders/status", createOrderAccess(database, now).route]]);
   const server = createApp(routes);
   await new Promise<void>((resolve) => server.listen(0, "127.0.0.1", resolve));
   const port = (server.address() as AddressInfo).port;
@@ -139,7 +139,7 @@ test("five failed lookups lock the normalized key; correct telephone gets generi
   const database = new FakeDatabase();
   database.orders.set("ORD-42", { phone: "020 1234 5678", status: "Ready", customerName: "Private Name", address: "Private Address" });
   const digest = orderNumberDigest("ORD-42");
-  const { server, url } = await start(database);
+  const { server, url } = await start(database, () => database.clock);
   try {
     for (let index = 0; index < 5; index += 1) {
       const response = await lookup(url, " ORD-42 ", "incorrect");
