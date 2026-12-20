@@ -1,9 +1,10 @@
 import test from "node:test";
 import assert from "node:assert/strict";
+import { runInNewContext } from "node:vm";
 import type { AddressInfo } from "node:net";
 import { createApp, shutdown } from "./http.ts";
 import type { Routes } from "./http.ts";
-import { createCartRoutes, MAX_CART_QUANTITY, type CartDatabase } from "./cart.ts";
+import { createCartRoutes, MAX_CART_LINES, MAX_CART_QUANTITY, type CartDatabase } from "./cart.ts";
 
 class FakeCartDatabase implements CartDatabase {
   readonly statements: { sql: string; values: readonly unknown[] }[] = [];
@@ -14,8 +15,6 @@ class FakeCartDatabase implements CartDatabase {
       const ids = values[0] as string[];
       return this.rows.filter((row) => ids.includes(String(row.id)) && row.is_available !== false).map(({ id, name, price_pence }) => ({ id, name, price_pence }));
     }
-    if (sql.startsWith("SELECT id, name, sort_order FROM categories")) return [];
-    if (sql.startsWith("SELECT m.id, m.category_id")) return this.rows.map((row) => ({ ...row, category_id: null, thumbnail_ref: null, is_available: row.is_available !== false }));
     throw new Error("Unexpected SQL");
   }
 }
@@ -27,6 +26,11 @@ async function start(database: CartDatabase) {
 }
 async function post(base: string, value: unknown) {
   return fetch(`${base}/api/cart/data`, { method: "POST", headers: { "content-type": "application/json" }, body: JSON.stringify(value) });
+}
+function clientPage(html: string): string {
+  const source = html.split("<script>")[1]?.split("</script>")[0];
+  assert.ok(source);
+  return source;
 }
 
 test("cart data uses current server prices and computes quantity totals in integer pence", async () => {
@@ -61,6 +65,16 @@ test("cart rejects malformed IDs, duplicate lines, non-integer or out-of-range q
   } finally { await shutdown(server); }
 });
 
+test("database IDs above BIGINT maximum receive invalid cart before any query", async () => {
+  const db = new FakeCartDatabase(), { server, base } = await start(db);
+  try {
+    const response = await post(base, { items: [{ id: "9223372036854775808", quantity: 1 }] });
+    assert.equal(response.status, 400);
+    assert.deepEqual(await response.json(), { error: "invalid_cart" });
+    assert.equal(db.statements.length, 0);
+  } finally { await shutdown(server); }
+});
+
 test("unknown and newly unavailable lines are excluded and empty cart has zero total", async () => {
   const db = new FakeCartDatabase();
   db.rows.push({ id: 1, name: "Available", price_pence: 100 }, { id: 2, name: "Sold out", price_pence: 200, is_available: false });
@@ -72,33 +86,82 @@ test("unknown and newly unavailable lines are excluded and empty cart has zero t
   } finally { await shutdown(server); }
 });
 
-test("cart review is public, responsive, and stores only session item IDs and quantities", async () => {
+test("cart review remains public and cart router does not register the public menu", async () => {
   const { server, base } = await start(new FakeCartDatabase());
   try {
     const response = await fetch(`${base}/cart`), html = await response.text();
     assert.equal(response.status, 200);
     assert.match(html, /Your cart is empty/);
     assert.match(html, /sessionStorage/);
-    assert.match(html, /JSON\.stringify\(lines\.map\(x=>\(\{id:x\.id,quantity:x\.quantity\}\)\)\)/);
-    assert.match(html, /Indicative total/);
+    assert.ok(html.includes("Indicative total"));
     assert.match(html, /Remove/);
     assert.match(html, /name="viewport"/);
-    assert.doesNotMatch(html, /localStorage|pricePence:\s*item/);
+    assert.doesNotMatch(html, /localStorage|pricePence:/);
+    assert.equal((await fetch(`${base}/menu`)).status, 404);
   } finally { await shutdown(server); }
 });
 
-test("menu offers controls only for available items and escapes all menu content", async () => {
-  const db = new FakeCartDatabase();
-  db.rows.push({ id: 1, name: "<script>Soup</script>", price_pence: 325 }, { id: 2, name: "Sold out", price_pence: 500, is_available: false });
-  const { server, base } = await start(db);
+test("review page trims stored data to 100 lines before requesting cart details", async () => {
+  const { server, base } = await start(new FakeCartDatabase());
   try {
-    const html = await (await fetch(`${base}/menu`)).text();
-    assert.match(html, /&lt;script&gt;Soup&lt;\/script&gt;/);
-    assert.doesNotMatch(html, /<script>Soup/);
-    assert.equal((html.match(/class="add"/g) ?? []).length, 1);
-    const soldOut = html.slice(html.indexOf("Sold out"), html.indexOf("Sold out") + 160);
-    assert.doesNotMatch(soldOut, /<form|<button/);
-    assert.match(html, /sessionStorage/);
-    assert.match(html, /href="\/cart"/);
+    const source = clientPage(await (await fetch(`${base}/cart`)).text());
+    const stored = Array.from({ length: MAX_CART_LINES + 1 }, (_, index) => ({ id: String(index + 1), quantity: 1 }));
+    const writes: string[] = [], requests: string[] = [];
+    const elements = new Map<string, any>();
+    const element = (id: string) => {
+      if (!elements.has(id)) elements.set(id, { textContent: "", children: [], replaceChildren(...children: unknown[]) { this.children = children; }, append(...children: unknown[]) { this.children.push(...children); }, setAttribute() {} });
+      return elements.get(id);
+    };
+    runInNewContext(source, {
+      document: { getElementById: element, createElement: () => element(`created-${Math.random()}`) },
+      sessionStorage: { getItem: () => JSON.stringify(stored), setItem: (_key: string, value: string) => writes.push(value) },
+      fetch: (_url: string, init: { body: string }) => { requests.push(init.body); return new Promise(() => {}); },
+      Number, JSON, Set, String, Error,
+    });
+    assert.equal(JSON.parse(writes[0] ?? "[]").length, MAX_CART_LINES);
+    assert.equal(JSON.parse(requests[0] ?? "{}").items.length, MAX_CART_LINES);
+  } finally { await shutdown(server); }
+});
+
+test("only the newest overlapping review refresh updates items, message and total", async () => {
+  const { server, base } = await start(new FakeCartDatabase());
+  try {
+    const source = clientPage(await (await fetch(`${base}/cart`)).text());
+    const stored = JSON.stringify([{ id: "1", quantity: 1 }]);
+    const pending: { resolve: (response: unknown) => void; reject: (error: Error) => void }[] = [];
+    const elements = new Map<string, any>(); let created = 0;
+    const element = (id: string) => {
+      if (!elements.has(id)) elements.set(id, { textContent: "", children: [], replaceChildren(...children: unknown[]) { this.children = children; }, append(...children: unknown[]) { this.children.push(...children); }, setAttribute() {} });
+      return elements.get(id);
+    };
+    runInNewContext(source, {
+      document: { getElementById: element, createElement: () => element(`node-${++created}`) },
+      sessionStorage: { getItem: () => stored, setItem() {} },
+      fetch: () => new Promise((resolve, reject) => pending.push({ resolve, reject })),
+      Number, JSON, Set, String, Error,
+    });
+    const reply = (name: string, totalPence: number) => ({ ok: true, json: async () => ({ items: [{ id: "1", name, pricePence: totalPence, quantity: 1, lineTotalPence: totalPence }], totalPence }) });
+    pending[0]?.resolve(reply("Initial", 100));
+    await new Promise((resolve) => setImmediate(resolve));
+    const inputs = () => [...elements.values()].filter((node) => node.type === "number");
+    inputs().at(-1)?.onchange();
+    inputs().at(-1)?.onchange();
+    assert.equal(pending.length, 3);
+    pending[2]?.resolve(reply("Newest", 300));
+    await new Promise((resolve) => setImmediate(resolve));
+    pending[1]?.resolve(reply("Stale", 200));
+    await new Promise((resolve) => setImmediate(resolve));
+    assert.ok([...elements.values()].some((node) => node.textContent === "Newest"));
+    assert.ok([...elements.values()].some((node) => node.textContent === "Indicative total: £3.00"));
+    assert.ok(![...elements.values()].some((node) => node.textContent === "Stale"));
+    const before = element("message").textContent;
+    inputs().at(-1)?.onchange();
+    inputs().at(-1)?.onchange();
+    pending[4]?.resolve(reply("Newest again", 400));
+    await new Promise((resolve) => setImmediate(resolve));
+    pending[3]?.reject(new Error("old failure"));
+    await new Promise((resolve) => setImmediate(resolve));
+    assert.equal(element("message").textContent, before);
+    assert.ok([...elements.values()].some((node) => node.textContent === "Indicative total: £4.00"));
   } finally { await shutdown(server); }
 });

@@ -1,6 +1,7 @@
 import test from "node:test";
 import assert from "node:assert/strict";
 import { randomBytes } from "node:crypto";
+import { runInNewContext } from "node:vm";
 import { readdirSync, readFileSync } from "node:fs";
 import type { AddressInfo } from "node:net";
 import { join } from "node:path";
@@ -399,5 +400,32 @@ test("administrator page retains category controls and keeps the saved item id b
     const savedId = page.indexOf('f.elements.id.value=saved.id');
     const upload = page.indexOf("if(file){const data=new FormData()");
     assert.ok(savedId >= 0 && upload > savedId);
+  } finally { await shutdown(server); }
+});
+
+test("the real public menu offers cart controls and refuses a 101st distinct item", async () => {
+  const db = new FakeMenuDatabase();
+  db.items.push({ id: 101, category_id: null, name: "Fresh soup", description: null, ingredients: null, price_pence: 325, is_available: true });
+  const { server, base } = await start(db);
+  try {
+    const html = await (await fetch(`${base}/menu`)).text();
+    assert.match(html, /class="add" data-id="101"/);
+    assert.match(html, /href="\/cart"/);
+    const source = html.split("<script>")[1]?.split("</script>")[0];
+    assert.ok(source);
+    class Form { elements = { quantity: { value: "1" } }; dataset = { id: "101" }; matches(selector: string) { return selector === ".add"; } }
+    const form = new Form(), message = { textContent: "" }, lines = Array.from({ length: 100 }, (_, index) => ({ id: String(index + 1), quantity: 1 }));
+    let stored = JSON.stringify(lines), submit: ((event: any) => void) | undefined;
+    runInNewContext(source, {
+      document: { getElementById: () => message, addEventListener: (_type: string, listener: (event: any) => void) => { submit = listener; } },
+      HTMLFormElement: Form,
+      sessionStorage: { getItem: () => stored, setItem: (_key: string, value: string) => { stored = value; } },
+      Number, JSON, Array,
+    });
+    let prevented = false;
+    submit?.({ target: form, preventDefault: () => { prevented = true; } });
+    assert.equal(prevented, true);
+    assert.equal(JSON.parse(stored).length, 100);
+    assert.match(message.textContent, /no more than 100/);
   } finally { await shutdown(server); }
 });
