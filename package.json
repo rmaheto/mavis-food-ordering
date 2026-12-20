@@ -7,8 +7,10 @@
     "node": ">=24"
   },
   "dependencies": {
+    "@aws-sdk/client-s3": "^3",
     "@aws-sdk/client-secrets-manager": "^3",
-    "pg": "^8"
+    "pg": "^8",
+    "sharp": "0.35.6"
   },
   "devDependencies": {
     "@types/node": "^24",
