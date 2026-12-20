@@ -108,7 +108,7 @@ test("creates a normalized first administrator within one locked transaction", a
   const hash = database.admins[0]?.password_hash;
   assert.match(hash ?? "", /^scrypt\$/);
   assert.ok(!hash?.includes(PASSWORD));
-  assert.deepEqual(database.statements.map(({ sql }) => sql.split(" ").slice(0, 3).join(" ")), [
+  assert.deepEqual(database.statements.map(({ sql }) => sql.split(" ").slice(0, 4).join(" ")), [
     "SELECT pg_advisory_xact_lock($1)",
     "SELECT id FROM admin_users",
     "SELECT id FROM admin_users",
