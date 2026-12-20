@@ -421,7 +421,7 @@ async function publicMenu(database: MenuDatabase, base: string | undefined, res:
       <h1>Menu</h1>
       ${canAdd ? '<a class="cart-link" href="/cart"><span>Review cart</span><span aria-hidden="true">·</span><span id="cartCount" aria-live="polite" aria-atomic="true">0 items</span></a>' : ''}
     </header>
-    <p class="status" id="message" role="status" aria-live="polite"></p>
+    <p class="status" id="message" role="status" aria-live="polite" aria-atomic="true"></p>
     ${html || '<p class="empty">There are no menu items available right now.</p>'}
     ${canAdd ? '<aside class="sticky-review"><span>Cart: <span id="stickyCount" aria-live="polite" aria-atomic="true">0 items</span></span><a href="/cart">Review cart</a></aside>' : ''}
   </main>
