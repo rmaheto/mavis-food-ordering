@@ -164,10 +164,10 @@ async function insertOrder(database: Database, orderNumber: string): Promise<voi
 }
 async function removeOrder(database: Database, orderNumber: string): Promise<void> {
   const key = createHash("sha256").update(orderNumber).digest("hex");
-  // Release any test lock after all lock assertions have completed so cleanup
-  // removes only an expired state row and does not alter production lock behavior.
-  await database.queryRows("UPDATE order_lookup_attempts SET locked_until = now() WHERE order_key = $1", [key]);
+  // Delete scratch state directly; changing the lock on a row below the lock
+  // threshold would violate the table's lock-at-limit constraint.
   await database.queryRows("DELETE FROM order_lookup_attempts WHERE order_key = $1", [key]);
+  await database.queryRows("DELETE FROM orders WHERE order_number = $1", [orderNumber]);
 }
 
 test("integration: 60 parallel incorrect guesses allow at most five order lookups and a locked request preserves lock expiry", { skip: !live }, async () => {
