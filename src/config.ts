@@ -8,6 +8,7 @@ export interface Config {
   readonly port: number;
   readonly region: string;
   readonly imageBaseUrl?: string;
+  readonly imageBucket?: string;
   readonly db: {
     readonly host: string;
     readonly port: number;
@@ -93,6 +94,16 @@ function optionalImageBaseUrl(env: NodeJS.ProcessEnv): string | undefined {
   }
 }
 
+function optionalImageBucket(env: NodeJS.ProcessEnv): string | undefined {
+  const value = env["IMAGE_BUCKET"];
+  if (value === undefined) return undefined;
+  if (value.length < 3 || value.length > 63 || !/^[a-z0-9](?:[a-z0-9.-]*[a-z0-9])$/.test(value)
+    || value.includes("..") || /^\d+\.\d+\.\d+\.\d+$/.test(value)) {
+    throw new ConfigError("IMAGE_BUCKET", "malformed");
+  }
+  return value;
+}
+
 export function loadConfig(env: NodeJS.ProcessEnv): Config {
   const host = hostname(env, "DB_HOST");
   const dbPort = parsePort("DB_PORT", required(env, "DB_PORT"));
@@ -103,5 +114,6 @@ export function loadConfig(env: NodeJS.ProcessEnv): Config {
   const rawPort = env["PORT"];
   const port = rawPort === undefined ? DEFAULT_PORT : parsePort("PORT", rawPort);
   const imageBaseUrl = optionalImageBaseUrl(env);
-  return { port, region, ...(imageBaseUrl === undefined ? {} : { imageBaseUrl }), db: { host, port: dbPort, name, secretArn, caFile, ca } };
+  const imageBucket = optionalImageBucket(env);
+  return { port, region, ...(imageBaseUrl === undefined ? {} : { imageBaseUrl }), ...(imageBucket === undefined ? {} : { imageBucket }), db: { host, port: dbPort, name, secretArn, caFile, ca } };
 }
