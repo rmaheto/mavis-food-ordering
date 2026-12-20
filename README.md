@@ -149,3 +149,13 @@ Administrator sign-in is available at `POST /admin/api/sign-in`; sign-out is `PO
 Passwords are stored as salted scrypt hashes. Sessions use opaque random cookie tokens; only SHA-256 token hashes are stored in PostgreSQL. The cookie is scoped to `/admin` and uses `HttpOnly`, `Secure`, and `SameSite=Strict`. State-changing admin requests require the `x-csrf-token` returned by sign-in. All `/admin` paths except the sign-in endpoint are authenticated before route dispatch.
 
 Failed sign-ins are keyed by normalized email only. Five failures trigger a 15-minute lock. On failed sign-in the application removes attempts older than 24 hours only when no lock remains active; successful sign-in removes expired sessions. Apply `db/migrations/003_admin_auth.sql` after the existing migrations and run `db/tests/admin_auth_test.sql` against a scratch PostgreSQL database.
+
+## First administrator
+
+Run the command deliberately from the application image with `node src/create-admin.ts`. It creates the first administrator only; it does not start an HTTP listener, and the application does not run it at startup.
+
+Set `ADMIN_EMAIL` to the administrator's email address. Create a Secrets Manager secret beforehand whose value is a JSON object with a `password` field, then set `ADMIN_PASSWORD_SECRET_ARN` to that secret's ARN. The password must contain 12 to 1024 characters. Do not put the password in environment variables or command-line arguments. The command reads the secret at runtime, uses the application database secret and verified PostgreSQL TLS connection, and never writes to Secrets Manager.
+
+Running the command requires the database migrations to be applied and the application database role to have permission to create administrator records. An existing administrator with the same normalized email is reported as already provisioned; if another administrator exists, sign in and create any further administrators through the administrator interface.
+
+Before this command can run in a deployed environment, an ECS run definition, IAM permission to read the administrator password secret, and runbook steps for running the command in AWS are still required.

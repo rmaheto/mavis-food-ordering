@@ -64,9 +64,12 @@ class FakeAuthDatabase implements AuthDatabase {
     }
     if (sql.startsWith("INSERT INTO admin_users")) {
       const email = String(values[0]);
-      if (this.admins.some((admin) => admin.email.toLowerCase() === email.toLowerCase())) throw new Error("duplicate");
+      if (this.admins.some((admin) => admin.email.toLowerCase() === email.toLowerCase())) {
+        if (sql.includes("ON CONFLICT (lower(email))")) return [];
+        throw new Error("duplicate");
+      }
       this.admins.push({ id: this.#nextId++, email, password_hash: String(values[1]), is_active: true });
-      return [];
+      return sql.includes("RETURNING id") ? [{ id: this.#nextId - 1 }] : [];
     }
     throw new Error(`Unexpected statement: ${sql}`);
   }
@@ -216,6 +219,14 @@ test("successful sign-in stores only the session-token hash, deletes expired ses
     assert.equal(created.status, 201);
     assert.equal(db.admins[1]?.email, "new@example.com");
     assert.match(db.admins[1]?.password_hash ?? "", /^scrypt\$/);
+    const duplicate = await fetch(`${base}/admin/api/admins`, {
+      method: "POST",
+      headers: { cookie, "x-csrf-token": data.csrfToken, "content-type": "application/json" },
+      body: JSON.stringify({ email: " NEW@example.com ", password: "another long password" }),
+    });
+    assert.equal(duplicate.status, 409);
+    assert.deepEqual(await duplicate.json(), { error: "conflict" });
+    assert.equal(db.admins.length, 2);
     const signedOut = await fetch(`${base}/admin/api/sign-out`, {
       method: "POST",
       headers: { cookie, "x-csrf-token": data.csrfToken },
