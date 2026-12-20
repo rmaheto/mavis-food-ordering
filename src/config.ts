@@ -7,6 +7,7 @@ import { readFileSync } from "node:fs";
 export interface Config {
   readonly port: number;
   readonly region: string;
+  readonly imageBaseUrl?: string;
   readonly db: {
     readonly host: string;
     readonly port: number;
@@ -57,6 +58,20 @@ function hostname(env: NodeJS.ProcessEnv, name: string): string {
   return value;
 }
 
+function imageBaseUrl(env: NodeJS.ProcessEnv): string | undefined {
+  const value = env["IMAGE_BASE_URL"];
+  if (value === undefined || value === "") return undefined;
+  try {
+    const url = new URL(value);
+    if (url.protocol !== "https:" || url.hostname === "" || url.username !== "" || url.password !== "" || url.search !== "" || url.hash !== "") {
+      throw new Error("invalid URL");
+    }
+    return url.toString().replace(/\/+$/, "");
+  } catch {
+    throw new ConfigError("IMAGE_BASE_URL", "malformed");
+  }
+}
+
 // The CA file must be readable and parse as a certificate.
 function certificateAuthority(env: NodeJS.ProcessEnv, name: string): { caFile: string; ca: string } {
   const caFile = required(env, name);
@@ -84,5 +99,6 @@ export function loadConfig(env: NodeJS.ProcessEnv): Config {
   const region = matching(env, "APP_REGION", REGION, 32);
   const rawPort = env["PORT"];
   const port = rawPort === undefined ? DEFAULT_PORT : parsePort("PORT", rawPort);
-  return { port, region, db: { host, port: dbPort, name, secretArn, caFile, ca } };
+  const imageUrl = imageBaseUrl(env);
+  return { port, region, ...(imageUrl === undefined ? {} : { imageBaseUrl: imageUrl }), db: { host, port: dbPort, name, secretArn, caFile, ca } };
 }
