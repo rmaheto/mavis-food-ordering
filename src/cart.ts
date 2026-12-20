@@ -1,6 +1,7 @@
 import type { IncomingMessage, ServerResponse } from "node:http";
 import { routeKey } from "./http.ts";
 import type { Routes } from "./http.ts";
+import { styleElement } from "./page-styles.ts";
 
 export interface CartDatabase { queryRows(text: string, values?: readonly unknown[]): Promise<unknown[]> }
 export const MAX_CART_QUANTITY = 99;
@@ -65,13 +66,91 @@ async function cartData(database: CartDatabase, req: IncomingMessage, res: Serve
   json(res, 200, { items, totalPence });
 }
 
-const CART_PAGE = `<!doctype html><html lang="en"><head><meta charset="utf-8"><meta name="viewport" content="width=device-width,initial-scale=1"><title>Your cart</title><style>body{font:1rem system-ui,sans-serif;max-width:60rem;margin:1rem auto;padding:0 1rem;color:#222}li{padding:1rem 0;border-bottom:1px solid #bbb;display:grid;grid-template-columns:minmax(0,1fr) auto;gap:.5rem;overflow-wrap:anywhere}button,input{font:inherit;padding:.45rem}label{display:block}#message{min-height:1.5em}#total{font-weight:700;font-size:1.2rem}</style></head><body><main><h1>Your cart</h1><p id="message" role="status" aria-live="polite"></p><ul id="items"></ul><p id="total"></p><p><a href="/menu">Back to menu</a></p></main><script>(()=>{const key='cart-items',list=document.getElementById('items'),message=document.getElementById('message'),total=document.getElementById('total');let newest=0;const money=p=>'£'+(p/100).toFixed(2);function read(){try{const data=JSON.parse(sessionStorage.getItem(key)||'[]');if(!Array.isArray(data))return[];return data.filter(x=>x&&typeof x.id==='string'&&/^[1-9][0-9]{0,18}$/.test(x.id)&&Number.isSafeInteger(x.quantity)&&x.quantity>0&&x.quantity<=99).slice(0,100)}catch{return[]}}function save(lines){try{sessionStorage.setItem(key,JSON.stringify(lines.map(x=>({id:x.id,quantity:x.quantity}))))}catch{message.textContent='Session storage is unavailable; cart changes may not be saved.'}}function change(id,quantity){const lines=read(),line=lines.find(x=>x.id===id);if(!line)return;if(quantity<1)save(lines.filter(x=>x.id!==id));else{line.quantity=quantity;save(lines)}draw()}function draw(){const request=++newest,lines=read();save(lines);list.replaceChildren();total.textContent='';if(!lines.length){message.textContent='Your cart is empty.';return}message.textContent='Prices shown are indicative and use current menu data.';fetch('/api/cart/data',{method:'POST',headers:{'content-type':'application/json'},body:JSON.stringify({items:lines})}).then(async r=>{if(!r.ok)throw Error();return r.json()}).then(data=>{if(request!==newest)return;list.replaceChildren();for(const item of data.items){const li=document.createElement('li'),details=document.createElement('div'),controls=document.createElement('div'),name=document.createElement('strong'),price=document.createElement('p'),label=document.createElement('label'),input=document.createElement('input'),remove=document.createElement('button');name.textContent=item.name;price.textContent=money(item.pricePence)+' each · '+money(item.lineTotalPence);details.append(name,price);label.textContent='Quantity ';input.type='number';input.min='1';input.max='99';input.value=String(item.quantity);input.setAttribute('aria-label','Quantity for '+item.name);input.onchange=()=>{const n=Number(input.value);if(!Number.isSafeInteger(n)||n<1||n>99){message.textContent='Enter a quantity from 1 to 99.';draw();return}change(item.id,n)};remove.type='button';remove.textContent='Remove';remove.onclick=()=>change(item.id,0);controls.append(label,remove);label.append(input);li.append(details,controls);list.append(li)}const valid=new Set(data.items.map(x=>x.id)),remaining=lines.filter(x=>valid.has(x.id));if(remaining.length!==lines.length){save(remaining);message.textContent='Unavailable items were removed from your cart.'}if(!data.items.length)message.textContent='Your cart is empty. Menu availability may have changed.';else total.textContent='Indicative total: '+money(data.totalPence)}).catch(()=>{if(request===newest)message.textContent='Cart details could not be loaded. Please try again.'})}draw()})();</script></body></html>`;
+const CART_PAGE = `<!doctype html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width,initial-scale=1">
+<title>Your cart</title>
+<style>body{font:1rem system-ui,sans-serif;max-width:60rem;margin:1rem auto;padding:0 1rem;color:#222}li{padding:1rem 0;border-bottom:1px solid #bbb;display:grid;grid-template-columns:minmax(0,1fr) auto;gap:.5rem;overflow-wrap:anywhere}button,input{font:inherit;padding:.45rem}label{display:block}#message{min-height:1.5em}#total{font-weight:700;font-size:1.2rem}</style>
+</head>
+<body>
+<main>
+<h1>Your cart</h1>
+<p id="message" role="status" aria-live="polite"></p>
+<ul id="items"></ul>
+<p id="total"></p>
+<p><a href="/menu">Back to menu</a></p>
+</main>
+<script>
+(()=>{
+  const key='cart-items',list=document.getElementById('items'),message=document.getElementById('message'),total=document.getElementById('total');
+  let newest=0;
+  const money=p=>'£'+(p/100).toFixed(2);
+  function read(){
+    try{
+      const data=JSON.parse(sessionStorage.getItem(key)||'[]');
+      if(!Array.isArray(data))return[];
+      return data.filter(x=>x&&typeof x.id==='string'&&/^[1-9][0-9]{0,18}$/.test(x.id)&&Number.isSafeInteger(x.quantity)&&x.quantity>0&&x.quantity<=99).slice(0,100)
+    }catch{return[]}
+  }
+  function save(lines){
+    try{sessionStorage.setItem(key,JSON.stringify(lines.map(x=>({id:x.id,quantity:x.quantity}))))}
+    catch{message.textContent='Session storage is unavailable; cart changes may not be saved.'}
+  }
+  function change(id,quantity){
+    const lines=read(),line=lines.find(x=>x.id===id);
+    if(!line)return;
+    if(quantity<1)save(lines.filter(x=>x.id!==id));
+    else{line.quantity=quantity;save(lines)}
+    draw()
+  }
+  function draw(){
+    const request=++newest,lines=read();
+    save(lines);list.replaceChildren();total.textContent='';
+    if(!lines.length){message.textContent='Your cart is empty.';return}
+    message.textContent='Prices shown are indicative and use current menu data.';
+    fetch('/api/cart/data',{method:'POST',headers:{'content-type':'application/json'},body:JSON.stringify({items:lines})})
+      .then(async r=>{if(!r.ok)throw Error();return r.json()})
+      .then(data=>{
+        if(request!==newest)return;
+        list.replaceChildren();
+        for(const item of data.items){
+          const li=document.createElement('li'),details=document.createElement('div'),controls=document.createElement('div');
+          const name=document.createElement('strong'),price=document.createElement('p'),label=document.createElement('label');
+          const input=document.createElement('input'),remove=document.createElement('button');
+          name.textContent=item.name;
+          price.textContent=money(item.pricePence)+' each · '+money(item.lineTotalPence);
+          details.append(name,price);
+          label.textContent='Quantity ';
+          input.type='number';input.min='1';input.max='99';input.value=String(item.quantity);
+          input.setAttribute('aria-label','Quantity for '+item.name);
+          input.onchange=()=>{
+            const n=Number(input.value);
+            if(!Number.isSafeInteger(n)||n<1||n>99){message.textContent='Enter a quantity from 1 to 99.';draw();return}
+            change(item.id,n)
+          };
+          remove.type='button';remove.textContent='Remove';remove.onclick=()=>change(item.id,0);
+          controls.append(label,remove);label.append(input);li.append(details,controls);list.append(li)
+        }
+        const valid=new Set(data.items.map(x=>x.id)),remaining=lines.filter(x=>valid.has(x.id));
+        if(remaining.length!==lines.length){save(remaining);message.textContent='Unavailable items were removed from your cart.'}
+        if(!data.items.length)message.textContent='Your cart is empty. Menu availability may have changed.';
+        else total.textContent='Indicative total: '+money(data.totalPence)
+      })
+      .catch(()=>{if(request===newest)message.textContent='Cart details could not be loaded. Please try again.'})
+  }
+  draw()
+})();
+</script>
+</body>
+</html>`;
 
 export function createCartRoutes(database: CartDatabase, _imageBaseUrl?: string): Routes {
   const routes: Routes = new Map();
   routes.set(routeKey("GET", "/cart"), (_req, res) => {
     res.writeHead(200, { "content-type": "text/html; charset=utf-8", "cache-control": "no-store", "x-content-type-options": "nosniff", "referrer-policy": "no-referrer" });
-    res.end(CART_PAGE);
+    res.end(CART_PAGE.replace("</head>", `${styleElement()}</head>`));
   });
   routes.set(routeKey("POST", "/api/cart/data"), (req, res) => cartData(database, req, res));
   return routes;
