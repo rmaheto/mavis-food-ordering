@@ -88,7 +88,7 @@ All Terraform inputs are non-secret. See `infra/terraform/variables.tf` for defa
 | `db_ca_file`, `db_ca_cert_identifier`, `db_parameter_group_family` | CA bundle path and RDS PostgreSQL TLS settings. |
 | `app_db_role`, `migration_db_role` | Database role names created by the role provisioning run. |
 | `vpc_cidr` | VPC range. |
-| `db_name`, `db_username`, `db_engine_version`, `db_instance_class`, `db_allocated_storage` | Database name, bootstrap username, engine version and capacity. The bootstrap password is managed by RDS. |
+| `db_name`, `db_username`, `db_engine_version`, `db_instance_class`, `db_allocated_storage` | Database role, bootstrap username, engine version and capacity. The bootstrap password is managed by RDS. |
 | `db_backup_retention_days`, `db_multi_az`, `db_deletion_protection`, `db_skip_final_snapshot` | Backup and resilience controls. Deletion protection defaults to enabled and final snapshots are retained by default. |
 
 ## Environment provided to the application
@@ -175,3 +175,9 @@ Menu data is served only through authenticated `/admin/api/menu` routes. Changes
 Customers can check an order using `POST /api/orders/status` with a JSON object containing exactly `orderNumber` and `telephoneNumber`. The endpoint requires `application/json` and returns only the current status when both values match. Unknown order numbers and telephone mismatches receive the same generic not-found response.
 
 Status checks are throttled per order using a SHA-256 digest of the trimmed order number. Five attempts within a 15-minute window trigger a fixed 15-minute lock; requests made during an active lock are rejected without looking up the order. A successful match clears that order's throttle record. The lookup table stores only the digest and attempt timestamps/count, not the order number or telephone number. Apply `db/migrations/004_order_lookup_limits.sql` after migrations 001–003. Run `db/tests/order_lookup_limits_test.sql` on scratch PostgreSQL; request bodies larger than 8192 bytes are rejected and the connection is closed without draining the remaining body.
+
+## Public menu page
+
+Customers can view the public menu without signing in at `GET /menu`. Items are grouped by category, with uncategorised items shown last; the page shows item names, prices, availability and thumbnails without exposing descriptions or ingredients. Unavailable items remain visible but have no ordering controls.
+
+Set the optional `IMAGE_BASE_URL` configuration to the base URL where menu images are delivered. A thumbnail is rendered only when its stored reference is a safe relative path; absolute URLs, parent-directory traversal, backslashes, encoded references and other unsafe values show the image-unavailable fallback instead. Without a configured image base URL, all thumbnails use that fallback.
