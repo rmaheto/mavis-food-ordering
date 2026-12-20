@@ -2,6 +2,7 @@ import { ConfigError, loadConfig } from "./config.ts";
 import type { Config } from "./config.ts";
 import { createAdminAuth } from "./admin-auth.ts";
 import { Database } from "./database.ts";
+import { createOrderAccess } from "./order-access.ts";
 import { createApp, defaultRoutes, installShutdown } from "./http.ts";
 import { schemaReady } from "./schema-readiness.ts";
 
@@ -31,6 +32,7 @@ const ready = async (): Promise<boolean> => (await database.ready()) && (await s
 const auth = createAdminAuth(database);
 const routes = defaultRoutes(ready);
 for (const [key, handler] of auth.routes) routes.set(key, handler);
+routes.set("POST /api/orders/status", createOrderAccess(database).route);
 const server = createApp(routes, auth.authorize);
 server.once("error", () => {
   console.error("Server failed to start");
