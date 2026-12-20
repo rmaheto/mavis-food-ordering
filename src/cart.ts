@@ -80,7 +80,13 @@ const CART_PAGE = `<!doctype html>
 </head>
 <body>
   <main>
-    <h1>Your cart</h1>
+    <header class="page-header">
+      <h1>Your cart</h1>
+      <nav class="customer-nav" aria-label="Customer navigation">
+        <a href="/menu">Menu</a>
+        <a href="/cart" aria-current="page">Cart</a>
+      </nav>
+    </header>
     <p id="message" role="status" aria-live="polite"></p>
     <ul id="items" class="cart-list"></ul>
     <p id="total"></p>
