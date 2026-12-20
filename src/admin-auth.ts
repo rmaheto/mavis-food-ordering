@@ -199,7 +199,14 @@ export function createAdminAuth(database: AuthDatabase, now: () => number = Date
     }
     const email = normalizeEmail(body["email"]);
     const passwordHash = await createPasswordHash(body["password"]);
-    await database.queryRows("INSERT INTO admin_users (email, password_hash) VALUES ($1, $2)", [email, passwordHash]);
+    const inserted = await database.queryRows(
+      "INSERT INTO admin_users (email, password_hash) VALUES ($1, $2) ON CONFLICT (lower(email)) DO NOTHING RETURNING id",
+      [email, passwordHash],
+    );
+    if (inserted.length === 0) {
+      sendJson(res, 409, { error: "conflict" });
+      return;
+    }
     sendJson(res, 201, { status: "created" });
   };
 
