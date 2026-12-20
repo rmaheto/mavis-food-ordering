@@ -1,5 +1,6 @@
 import { ConfigError, loadConfig } from "./config.ts";
 import type { Config } from "./config.ts";
+import { createAdminAuth } from "./admin-auth.ts";
 import { Database } from "./database.ts";
 import { createApp, defaultRoutes, installShutdown } from "./http.ts";
 import { schemaReady } from "./schema-readiness.ts";
@@ -27,7 +28,10 @@ const database = new Database({
 // The schema check only reads; start-up never migrates.
 const ready = async (): Promise<boolean> => (await database.ready()) && (await schemaReady(database));
 
-const server = createApp(defaultRoutes(ready));
+const auth = createAdminAuth(database);
+const routes = defaultRoutes(ready);
+for (const [key, handler] of auth.routes) routes.set(key, handler);
+const server = createApp(routes, auth.authorize);
 server.once("error", () => {
   console.error("Server failed to start");
   process.exit(1);
