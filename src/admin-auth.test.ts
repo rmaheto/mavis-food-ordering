@@ -255,3 +255,19 @@ test("unauthenticated or invalid-session administrator creation is refused", asy
     await shutdown(server);
   }
 });
+
+test("only GET /admin bypasses auth for the page shell; menu APIs and other admin methods remain protected", async () => {
+  const db = new FakeAuthDatabase();
+  const auth = createAdminAuth(db);
+  const response = { status: 0, body: "", writeHead(status: number) { this.status = status; return this; }, end(body = "") { this.body = body; } };
+  const shell = await auth.authorize({ url: "/admin?from=login", method: "GET", headers: {} } as never, response as never);
+  assert.equal(shell, true);
+  assert.equal(db.statements.length, 0);
+  const menu = await auth.authorize({ url: "/admin/api/menu", method: "GET", headers: {} } as never, response as never);
+  assert.equal(menu, false);
+  assert.equal(response.status, 401);
+  assert.deepEqual(JSON.parse(response.body), { error: "authentication_failed" });
+  const postShell = await auth.authorize({ url: "/admin", method: "POST", headers: {} } as never, response as never);
+  assert.equal(postShell, false);
+  assert.equal(response.status, 401);
+});
