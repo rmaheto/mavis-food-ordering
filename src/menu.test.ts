@@ -1,6 +1,12 @@
 import test from "node:test";
 import assert from "node:assert/strict";
+import { randomBytes } from "node:crypto";
+import { readdirSync, readFileSync } from "node:fs";
 import type { AddressInfo } from "node:net";
+import { join } from "node:path";
+import { fileURLToPath } from "node:url";
+import pg from "pg";
+import type { Client as PgClient } from "pg";
 import { createMenuRoutes, poundsToPence } from "./menu.ts";
 import type { MenuDatabase } from "./menu.ts";
 import { createApp, shutdown } from "./http.ts";
@@ -59,7 +65,7 @@ class FakeMenuDatabase implements MenuDatabase {
   }
 }
 
-async function start(database: FakeMenuDatabase) {
+async function start(database: MenuDatabase) {
   const routes: Routes = createMenuRoutes(database);
   const server = createApp(routes);
   await new Promise<void>((resolve) => server.listen(0, "127.0.0.1", resolve));
@@ -134,4 +140,110 @@ test("items are validated, categorized, editable and availability changes leave 
     assert.equal(data.items[0]?.available, false);
     assert.equal(data.items[0]?.pricePence, 325);
   } finally { await shutdown(server); }
+});
+
+const env = process.env;
+const live = ["HOST", "DATABASE", "USER", "PASSWORD", "CA"].every((suffix) => {
+  const value = env[`ACP_TEST_PG${suffix}`];
+  return value !== undefined && value !== "";
+});
+const pgEnv = (suffix: string): string => env[`ACP_TEST_PG${suffix}`] as string;
+const migrationsDir = fileURLToPath(new URL("../db/migrations/", import.meta.url));
+
+async function connect(database: string): Promise<PgClient> {
+  const client = new pg.Client({
+    host: pgEnv("HOST"),
+    port: Number(env["ACP_TEST_PGPORT"] ?? "5432"),
+    database,
+    user: pgEnv("USER"),
+    password: pgEnv("PASSWORD"),
+    ssl: { ca: readFileSync(pgEnv("CA"), "utf8"), rejectUnauthorized: true },
+  });
+  client.on("error", () => {});
+  await client.connect();
+  return client;
+}
+
+test("integration: uncategorised items are listed and managed without changing other fields or order snapshots", { skip: !live }, async () => {
+  const databaseName = `acp_menu_${randomBytes(6).toString("hex")}`;
+  const admin = await connect(pgEnv("DATABASE"));
+  let scratch: PgClient | undefined;
+  let server: ReturnType<typeof createApp> | undefined;
+  let created = false;
+  try {
+    await admin.query(`CREATE DATABASE ${databaseName}`);
+    created = true;
+    scratch = await connect(databaseName);
+    const migrationFiles = readdirSync(migrationsDir).filter((name) => name.endsWith(".sql")).sort();
+    assert.ok(migrationFiles.length > 0);
+    for (const name of migrationFiles) await scratch.query(readFileSync(join(migrationsDir, name), "utf8"));
+
+    const category = await scratch.query("INSERT INTO categories (name, sort_order) VALUES ('Mains', 0) RETURNING id");
+    const categoryId = String(category.rows[0]?.id);
+    const categorized = await scratch.query("INSERT INTO menu_items (category_id, name, description, ingredients, price_pence, is_available) VALUES ($1, 'Soup', 'Hot soup', 'Tomato', 325, true) RETURNING id", [categoryId]);
+    const uncategorised = await scratch.query("INSERT INTO menu_items (category_id, name, description, ingredients, price_pence, is_available) VALUES (NULL, 'Zebra cake', 'Original description', 'Cocoa', 450, false) RETURNING id", []);
+    const uncategorisedSecond = await scratch.query("INSERT INTO menu_items (category_id, name, description, ingredients, price_pence, is_available) VALUES (NULL, 'Apple tart', 'Tart description', 'Apple', 500, true) RETURNING id");
+    const uncategorisedId = String(uncategorised.rows[0]?.id), secondId = String(uncategorisedSecond.rows[0]?.id);
+    const order = await scratch.query("INSERT INTO orders (order_number, customer_name, customer_phone, fulfilment_method, total_pence) VALUES ('MENU-SNAPSHOT', 'Test Customer', '01234567890', 'collection', 450) RETURNING id");
+    await scratch.query("INSERT INTO order_lines (order_id, menu_item_id, item_name, unit_price_pence, quantity) VALUES ($1, $2, 'Zebra cake at order time', 400, 1)", [order.rows[0]?.id, uncategorisedId]);
+
+    const statements: string[] = [];
+    const database: MenuDatabase = {
+      queryRows: async (text, values = []) => {
+        statements.push(text);
+        const result = await scratch!.query(text, [...values]);
+        return result.rows;
+      },
+    };
+    const routes: Routes = createMenuRoutes(database);
+    server = createApp(routes);
+    await new Promise<void>((resolve) => server!.listen(0, "127.0.0.1", resolve));
+    const port = (server.address() as AddressInfo).port;
+    const base = `http://127.0.0.1:${port}`;
+    const page = await (await fetch(`${base}/admin`)).text();
+    assert.match(page, /Uncategorised/);
+    assert.match(page, /button\('Edit'/);
+    assert.match(page, /Mark unavailable/);
+
+    const response = await fetch(`${base}/admin/api/menu`);
+    assert.equal(response.status, 200);
+    const data = await response.json() as { items: { id: string; categoryId: string | null; categoryName: string; name: string }[] };
+    assert.deepEqual(data.items.map((item) => item.name), ["Soup", "Apple tart", "Zebra cake"]);
+    assert.equal(data.items[0]?.categoryId, categoryId);
+    assert.equal(data.items[1]?.categoryId, null);
+    assert.equal(data.items[1]?.categoryName, "Uncategorised");
+
+    const before = await scratch.query("SELECT category_id, name, description, ingredients, price_pence, is_available, updated_at FROM menu_items WHERE id = $1", [uncategorisedId]);
+    const availability = await post(base, "/admin/api/menu/items", { id: uncategorisedId, available: true });
+    assert.equal(availability.status, 200);
+    const after = await scratch.query("SELECT category_id, name, description, ingredients, price_pence, is_available, updated_at FROM menu_items WHERE id = $1", [uncategorisedId]);
+    assert.deepEqual({ ...after.rows[0], is_available: before.rows[0]?.is_available, updated_at: before.rows[0]?.updated_at }, before.rows[0]);
+    assert.equal(after.rows[0]?.is_available, true);
+
+    const refused = await post(base, "/admin/api/menu/items", { id: uncategorisedId, name: "Changed cake", description: "Changed", ingredients: "Changed", price: "9.00", available: false });
+    assert.equal(refused.status, 400);
+    const unchanged = await scratch.query("SELECT category_id, name, description, ingredients, price_pence, is_available FROM menu_items WHERE id = $1", [uncategorisedId]);
+    assert.equal(unchanged.rows[0]?.name, "Zebra cake");
+    assert.equal(unchanged.rows[0]?.price_pence, 450);
+    assert.equal(unchanged.rows[0]?.is_available, true);
+
+    const categorizedUpdate = await post(base, "/admin/api/menu/items", { id: String(categorized.rows[0]?.id), name: "Tomato soup", description: "Updated soup", ingredients: "Tomato", price: "3.50", categoryId, available: false });
+    assert.equal(categorizedUpdate.status, 200);
+    const categorizedAfter = await scratch.query("SELECT category_id, name, description, ingredients, price_pence, is_available FROM menu_items WHERE id = $1", [categorized.rows[0]?.id]);
+    assert.equal(String(categorizedAfter.rows[0]?.category_id), categoryId);
+    assert.equal(categorizedAfter.rows[0]?.name, "Tomato soup");
+    assert.equal(categorizedAfter.rows[0]?.price_pence, 350);
+    assert.equal(categorizedAfter.rows[0]?.is_available, false);
+
+    const line = await scratch.query("SELECT item_name, unit_price_pence, quantity FROM order_lines WHERE order_id = $1", [order.rows[0]?.id]);
+    assert.deepEqual(line.rows, [{ item_name: "Zebra cake at order time", unit_price_pence: 400, quantity: 1 }]);
+    assert.ok(statements.every((statement) => !/\borders\b|\border_lines\b/i.test(statement)));
+    assert.ok(statements.some((statement) => /SET is_available = \$1 WHERE id = \$2/.test(statement)));
+    assert.equal(secondId.length > 0, true);
+  } finally {
+    if (server) await shutdown(server);
+    await scratch?.end().catch(() => {});
+    if (created) await admin.query(`DROP DATABASE IF EXISTS ${databaseName} WITH (FORCE)`).catch(() => {});
+    await admin.end().catch(() => {});
+  }
 });
