@@ -6,7 +6,14 @@ import type { MenuDatabase } from "./menu.ts";
 import { createApp, shutdown } from "./http.ts";
 
 class MenuFixture implements MenuDatabase {
-  constructor(readonly categories: unknown[] = [], readonly items: unknown[] = []) {}
+  readonly categories: unknown[];
+  readonly items: unknown[];
+
+  constructor(categories: unknown[] = [], items: unknown[] = []) {
+    this.categories = categories;
+    this.items = items;
+  }
+
   async queryRows(sql: string): Promise<unknown[]> {
     if (sql.startsWith("SELECT id, name, sort_order FROM categories")) return this.categories;
     if (sql.startsWith("SELECT m.id, m.category_id")) return this.items;
