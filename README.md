@@ -10,7 +10,7 @@ The JSON authentication routes are:
 - `POST /admin/auth/sign-out` revokes the current session; send the CSRF token in `X-CSRF-Token`.
 - `POST /admin/admins` creates an additional administrator and requires an authenticated session and `X-CSRF-Token`.
 
-Every other request under `/admin`, including requests for unknown paths, is checked server-side and refused without a valid session. Mutating requests require CSRF validation. Sessions are opaque random tokens with server-side expiry; only session-token hashes are stored. Passwords are salted scrypt hashes. Failed sign-ins are limited persistently by normalized email and direct peer address. There is no public signup or registration route.
+Every other request under `/admin`, including requests for unknown paths, is checked server-side and refused without a valid session. Mutating requests require CSRF validation. Sessions are opaque random tokens with server-side expiry; only session-token hashes are stored. Passwords are salted scrypt hashes. Failed sign-ins are limited persistently by normalized email only (not by peer address), so administrators sharing an App Runner proxy address do not lock each other out. There is no public signup or registration route.
 
 **Initial administrator provisioning is undefined and must be agreed as a secure, operator-controlled procedure before production.** No public bootstrap endpoint is provided. Migration `003_admin_auth.sql` adds session and sign-in-attempt tables; it does not provision an initial account.
 

@@ -7,6 +7,7 @@ const KEY_LENGTH = 64;
 const SESSION_MS = 8 * 60 * 60 * 1000;
 const MAX_FAILURES = 5;
 const LOCK_MS = 15 * 60 * 1000;
+const ATTEMPT_RETENTION_MS = 24 * 60 * 60 * 1000;
 const DUMMY_HASH = `scrypt$${SCRYPT_N}$${SCRYPT_R}$${SCRYPT_P}$${"00".repeat(16)}$${"00".repeat(KEY_LENGTH)}`;
 
 export interface AuthDatabase {
@@ -77,12 +78,12 @@ export class AdminAuth {
     this.#now = options.now ?? (() => new Date());
   }
 
-  async signIn(email: string, password: string, peer: string): Promise<SignInResult | null> {
+  async signIn(email: string, password: string, _peer: string): Promise<SignInResult | null> {
     const identity = normalizeEmail(email);
     if (identity.length === 0 || identity.length > 320 || password.length > 1024) return null;
-    const keys = [`email:${identity}`, `peer:${peer.slice(0, 200)}`];
+    const key = `email:${identity}`;
     const limited = await this.#db.queryRows(
-      "SELECT 1 FROM admin_auth_attempts WHERE attempt_key = ANY($1::text[]) AND locked_until > $2 LIMIT 1", [keys, this.#now()],
+      "SELECT 1 FROM admin_auth_attempts WHERE attempt_key = $1 AND locked_until > $2 LIMIT 1", [key, this.#now()],
     );
     if (limited.length > 0) return null;
     const rows = await this.#db.queryRows(
@@ -92,19 +93,23 @@ export class AdminAuth {
     const stored = typeof user?.password_hash === "string" ? user.password_hash : DUMMY_HASH;
     const valid = await verifyPassword(password, stored);
     if (!user || user.is_active !== true || !valid) {
-      for (const key of keys) {
-        await this.#db.queryRows(
-          `INSERT INTO admin_auth_attempts (attempt_key, failures, locked_until, updated_at)
-           VALUES ($1, 1, NULL, now())
-           ON CONFLICT (attempt_key) DO UPDATE SET
-             failures = CASE WHEN admin_auth_attempts.locked_until IS NOT NULL AND admin_auth_attempts.locked_until <= now() THEN 1 ELSE admin_auth_attempts.failures + 1 END,
-             locked_until = CASE WHEN (CASE WHEN admin_auth_attempts.locked_until IS NOT NULL AND admin_auth_attempts.locked_until <= now() THEN 1 ELSE admin_auth_attempts.failures + 1 END) >= $2 THEN now() + ($3 * interval '1 millisecond') ELSE NULL END,
-             updated_at = now()`, [key, MAX_FAILURES, LOCK_MS],
-        );
-      }
+      await this.#db.queryRows(
+        `DELETE FROM admin_auth_attempts
+         WHERE updated_at < now() - ($1 * interval '1 millisecond')
+           AND (locked_until IS NULL OR locked_until <= now())`, [ATTEMPT_RETENTION_MS],
+      );
+      await this.#db.queryRows(
+        `INSERT INTO admin_auth_attempts (attempt_key, failures, locked_until, updated_at)
+         VALUES ($1, 1, NULL, now())
+         ON CONFLICT (attempt_key) DO UPDATE SET
+           failures = CASE WHEN admin_auth_attempts.updated_at < now() - ($4 * interval '1 millisecond') THEN 1 ELSE admin_auth_attempts.failures + 1 END,
+           locked_until = CASE WHEN (CASE WHEN admin_auth_attempts.updated_at < now() - ($4 * interval '1 millisecond') THEN 1 ELSE admin_auth_attempts.failures + 1 END) >= $2 THEN now() + ($3 * interval '1 millisecond') ELSE NULL END,
+           updated_at = now()`, [key, MAX_FAILURES, LOCK_MS, LOCK_MS],
+      );
       return null;
     }
-    await this.#db.queryRows("DELETE FROM admin_auth_attempts WHERE attempt_key = ANY($1::text[])", [keys]);
+    await this.#db.queryRows("DELETE FROM admin_auth_attempts WHERE attempt_key = $1", [key]);
+    await this.#db.queryRows("DELETE FROM admin_sessions WHERE expires_at <= $1", [this.#now()]);
     const sessionToken = randomBytes(32).toString("base64url");
     const csrfToken = randomBytes(32).toString("base64url");
     const expiresAt = new Date(this.#now().getTime() + SESSION_MS);

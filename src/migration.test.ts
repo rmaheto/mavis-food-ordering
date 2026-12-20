@@ -163,7 +163,7 @@ test("the migration entry point refuses missing configuration and starts no serv
   assert.ok(!result.stdout.includes("Listening"));
 });
 
-test("integration: 001 and 002 apply once in order, a second run changes nothing", { skip: !live }, async () => {
+test("integration: all shipped migrations apply once in order, a second run changes nothing", { skip: !live }, async () => {
   await withDatabase(async (scratch) => {
     const files = readMigrationFiles(DEFAULT_MIGRATIONS_DIR);
     const names = files.map((file) => file.name);
@@ -270,8 +270,11 @@ test("integration: running the command opens no listener", { skip: !live }, asyn
   assert.equal(calls, 0);
 });
 
-test("integration: readiness needs version 2 applied and no unfinished row, and never migrates", { skip: !live }, async () => {
+test("integration: readiness needs the highest shipped migration applied and no unfinished row, and never migrates", { skip: !live }, async () => {
   await withDatabase(async (scratch) => {
+    const files = readMigrationFiles(DEFAULT_MIGRATIONS_DIR);
+    const highest = files.at(-1)?.number;
+    assert.ok(highest !== undefined);
     const check = await scratch.open();
     const db = new Database(
       {
@@ -291,15 +294,15 @@ test("integration: readiness needs version 2 applied and no unfinished row, and 
       await run(scratch.env);
       assert.equal(await schemaReady(db), true);
       assert.equal(await db.ready(), true);
-      await check.query("UPDATE schema_migrations SET applied_at = NULL WHERE number = 2");
+      await check.query("UPDATE schema_migrations SET applied_at = NULL WHERE number = $1", [highest]);
       assert.equal(await schemaReady(db), false);
-      await check.query("DELETE FROM schema_migrations WHERE number = 2");
+      await check.query("DELETE FROM schema_migrations WHERE number = $1", [highest]);
       assert.equal(await schemaReady(db), false);
       await check.query(
-        "INSERT INTO schema_migrations (number, name, sha256, applied_at) VALUES (2, 'x', 'y', now())",
+        "INSERT INTO schema_migrations (number, name, sha256, applied_at) VALUES ($1, 'x', 'y', now())", [highest],
       );
       assert.equal(await schemaReady(db), true);
-      await check.query("INSERT INTO schema_migrations (number, name, sha256) VALUES (3, 'z', 'y')");
+      await check.query("INSERT INTO schema_migrations (number, name, sha256) VALUES ($1, 'z', 'y')", [highest + 1]);
       assert.equal(await schemaReady(db), false);
     } finally {
       await db.close();
