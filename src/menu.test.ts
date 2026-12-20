@@ -291,7 +291,10 @@ test("unavailable menu items remain visible without order controls, and an empty
     const html = await (await fetch(`${base}/menu`)).text();
     assert.match(html, /Sold out stew/);
     assert.match(html, /Unavailable/);
-    assert.doesNotMatch(html, /<button|<form|<a\b/i);
+    const unavailableItem = html.match(/<li class="unavailable">[\s\S]*?<\/li>/)?.[0];
+    assert.ok(unavailableItem, "unavailable item card should be present");
+    assert.doesNotMatch(unavailableItem, /<button|<form|<a\b/i);
+    assert.match(html, /href="\/cart"/);
   } finally { await shutdown(server); }
   const empty = new FakeMenuDatabase(), started = await start(empty);
   try {

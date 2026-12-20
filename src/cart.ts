@@ -1,6 +1,7 @@
 import type { IncomingMessage, ServerResponse } from "node:http";
 import { routeKey } from "./http.ts";
 import type { Routes } from "./http.ts";
+import { PAGE_STYLES } from "./page-styles.ts";
 
 export interface CartDatabase { queryRows(text: string, values?: readonly unknown[]): Promise<unknown[]> }
 export const MAX_CART_QUANTITY = 99;
@@ -71,7 +72,7 @@ export function createCartRoutes(database: CartDatabase, _imageBaseUrl?: string)
   const routes: Routes = new Map();
   routes.set(routeKey("GET", "/cart"), (_req, res) => {
     res.writeHead(200, { "content-type": "text/html; charset=utf-8", "cache-control": "no-store", "x-content-type-options": "nosniff", "referrer-policy": "no-referrer" });
-    res.end(CART_PAGE);
+    res.end(CART_PAGE.replace("</head>", `<style>${PAGE_STYLES}</style></head>`));
   });
   routes.set(routeKey("POST", "/api/cart/data"), (req, res) => cartData(database, req, res));
   return routes;
