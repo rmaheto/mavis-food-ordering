@@ -333,7 +333,8 @@ test("integration: public menu route renders migrated PostgreSQL menu in a uniqu
     assert.ok(migrationFiles.length > 0);
     for (const name of migrationFiles) await scratch.query(readFileSync(join(migrationsDir, name), "utf8"));
     const category = await scratch.query("INSERT INTO categories (name, sort_order) VALUES ($1, 0) RETURNING id", ["Integration mains"]);
-    await scratch.query("INSERT INTO menu_items (category_id, name, description, ingredients, price_pence, is_available, thumbnail_ref) VALUES ($1, $2, $3, $4, $5, $6, $7)", [category.rows[0]?.id, "Integration dish", "must not leak", "private ingredients", 875, false, "dish/thumb.jpg"]);
+    // Migration 005 requires image_ref and thumbnail_ref to be supplied together.
+    await scratch.query("INSERT INTO menu_items (category_id, name, description, ingredients, price_pence, is_available, image_ref, thumbnail_ref) VALUES ($1, $2, $3, $4, $5, $6, $7, $8)", [category.rows[0]?.id, "Integration dish", "must not leak", "private ingredients", 875, false, "dish/original.jpg", "dish/thumb.jpg"]);
     const database: MenuDatabase = { queryRows: async (text, values = []) => (await scratch!.query(text, [...values])).rows };
     server = createApp(createMenuRoutes(database, "https://images.example.test"));
     await new Promise<void>((resolve) => server!.listen(0, "127.0.0.1", resolve));
@@ -352,4 +353,51 @@ test("integration: public menu route renders migrated PostgreSQL menu in a uniqu
     if (created) await admin.query(`DROP DATABASE IF EXISTS ${databaseName} WITH (FORCE)`).catch(() => {});
     await admin.end().catch(() => {});
   }
+});
+
+test("administrator form supports new images and replacement while preserving menu item references", async () => {
+  const statements: string[] = [];
+  const database: MenuDatabase = {
+    async queryRows(sql) {
+      statements.push(sql);
+      if (sql.startsWith("SELECT id, name, sort_order FROM categories")) return [];
+      if (sql.startsWith("SELECT m.id, m.category_id")) return [{
+        id: 12, category_id: null, name: "Dish", description: null, ingredients: null,
+        price_pence: 450, is_available: true, image_ref: "menu/11111111-1111-1111-1111-111111111111.jpg",
+        thumbnail_ref: "menu/11111111-1111-1111-1111-111111111111-thumbnail.jpg", category_name: null,
+      }];
+      throw new Error("Unexpected query");
+    },
+  };
+  const server = createApp(createMenuRoutes(database));
+  await new Promise<void>(resolve => server.listen(0, "127.0.0.1", resolve));
+  const base = `http://127.0.0.1:${(server.address() as AddressInfo).port}`;
+  try {
+    const page = await (await fetch(`${base}/admin`)).text();
+    assert.match(page, /name="image" type="file" accept="image\/jpeg,image\/png,image\/webp"/);
+    assert.match(page, /Choose another file to replace it/);
+    assert.match(page, /FormData\(\)/);
+    assert.match(page, /\/admin\/api\/menu\/items\/image/);
+    const response = await fetch(`${base}/admin/api/menu`);
+    const data = await response.json() as { items: { id: string; imageRef: string; thumbnailRef: string }[] };
+    assert.equal(data.items[0]?.id, "12");
+    assert.equal(data.items[0]?.imageRef, "menu/11111111-1111-1111-1111-111111111111.jpg");
+    assert.equal(data.items[0]?.thumbnailRef, "menu/11111111-1111-1111-1111-111111111111-thumbnail.jpg");
+    assert.match(statements[1] ?? "", /m\.image_ref, m\.thumbnail_ref/);
+  } finally { await shutdown(server); }
+});
+
+test("administrator page retains category controls and keeps the saved item id before image upload", async () => {
+  const { server, base } = await start(new FakeMenuDatabase());
+  try {
+    const page = await (await fetch(`${base}/admin`)).text();
+    assert.match(page, /button\('Rename'/);
+    assert.match(page, /button\('Move up'/);
+    assert.match(page, /button\('Move down'/);
+    assert.match(page, /categories\/rename/);
+    assert.match(page, /categories\/reorder/);
+    const savedId = page.indexOf('f.elements.id.value=saved.id');
+    const upload = page.indexOf("if(file){const data=new FormData()");
+    assert.ok(savedId >= 0 && upload > savedId);
+  } finally { await shutdown(server); }
 });

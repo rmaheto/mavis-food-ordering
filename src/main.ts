@@ -2,6 +2,7 @@ import { ConfigError, loadConfig } from "./config.ts";
 import type { Config } from "./config.ts";
 import { createAdminAuth } from "./admin-auth.ts";
 import { Database } from "./database.ts";
+import { createImageUploadRoutes } from "./image-upload.ts";
 import { createMenuRoutes } from "./menu.ts";
 import { createOrderAccessRoutes } from "./order-access.ts";
 import { createApp, defaultRoutes, installShutdown } from "./http.ts";
@@ -34,6 +35,7 @@ const auth = createAdminAuth(database);
 const routes = defaultRoutes(ready);
 for (const [key, handler] of auth.routes) routes.set(key, handler);
 for (const [key, handler] of createMenuRoutes(database, config.imageBaseUrl)) routes.set(key, handler);
+for (const [key, handler] of createImageUploadRoutes(database, config.imageBucket, config.region)) routes.set(key, handler);
 for (const [key, handler] of createOrderAccessRoutes(database)) routes.set(key, handler);
 const server = createApp(routes, auth.authorize);
 server.once("error", () => {

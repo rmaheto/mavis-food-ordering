@@ -139,3 +139,14 @@ test("IMAGE_BASE_URL rejects malformed, insecure, and trailing empty delimiters"
     failure({ ...valid, IMAGE_BASE_URL: value }, "IMAGE_BASE_URL", value);
   }
 });
+
+test("IMAGE_BUCKET is optional and accepts a valid bucket name", () => {
+  assert.equal(loadConfig(valid).imageBucket, undefined);
+  assert.equal(loadConfig({ ...valid, IMAGE_BUCKET: "mavis-menu-images-123" }).imageBucket, "mavis-menu-images-123");
+});
+
+test("IMAGE_BUCKET rejects malformed names without echoing the value", () => {
+  for (const value of ["ab", "UpperCase", "bad_name", "bad..dots", "-starts-bad", "ends-bad-", "192.168.1.1", "has space"]) {
+    failure({ ...valid, IMAGE_BUCKET: value }, "IMAGE_BUCKET", value);
+  }
+});

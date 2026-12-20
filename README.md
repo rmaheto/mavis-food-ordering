@@ -181,3 +181,11 @@ Status checks are throttled per order using a SHA-256 digest of the trimmed orde
 Customers can view the public menu without signing in at `GET /menu`. Items are grouped by category, with uncategorised items shown last; the page shows item names, prices, availability and thumbnails without exposing descriptions or ingredients. Unavailable items remain visible but have no ordering controls.
 
 Set the optional `IMAGE_BASE_URL` configuration to the base URL where menu images are delivered. A thumbnail is rendered only when its stored reference is a safe relative path; absolute URLs, parent-directory traversal, backslashes, encoded references and other unsafe values show the image-unavailable fallback instead. Without a configured image base URL, all thumbnails use that fallback.
+
+## Image uploads and thumbnails
+
+Mavis can choose a JPEG, PNG or WebP image while creating or editing a menu item. The server verifies the file content, rejects invalid or oversized submissions, re-encodes accepted images as JPEG and generates a thumbnail automatically. Both outputs are stored under generated object names and their paired references are saved with the menu item. Choosing another image replaces the current one; no visual-content moderation is performed.
+
+Configure the optional `IMAGE_BUCKET` setting with the name of the already provisioned private image bucket. `IMAGE_BASE_URL` remains the HTTPS delivery address used to display thumbnails. When `IMAGE_BUCKET` is not set, the application still starts and the administrator upload endpoint reports that image uploads are unavailable.
+
+Apply `db/migrations/005_menu_item_images.sql` after the earlier migrations. The constraint requires the original and thumbnail references to be both absent or both present. Run `db/tests/menu_item_images_test.sql` on a scratch PostgreSQL database with every migration applied.
