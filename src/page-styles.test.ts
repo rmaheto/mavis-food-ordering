@@ -10,7 +10,16 @@ import { createMenuRoutes } from "./menu.ts";
 import type { MenuDatabase } from "./menu.ts";
 import { PAGE_STYLES } from "./page-styles.ts";
 
-const database: MenuDatabase & CartDatabase = { queryRows: async () => [] };
+const database: MenuDatabase & CartDatabase = {
+  queryRows: async text => text.startsWith("SELECT m.id, m.category_id") ? [{
+    id: 1,
+    category_id: null,
+    name: "Sample dish",
+    price_pence: 325,
+    is_available: true,
+    thumbnail_ref: null,
+  }] : [],
+};
 
 async function start(routes: Routes) {
   const server = createApp(routes);
