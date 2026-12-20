@@ -1,12 +1,13 @@
 import { createHash } from "node:crypto";
 import type { IncomingMessage, ServerResponse } from "node:http";
 import { routeKey } from "./http.ts";
-import type { Handler, Routes } from "./http.ts";
+import type { Routes } from "./http.ts";
 
 const BODY_LIMIT = 8192;
 const GENERIC_BAD_REQUEST = { error: "invalid_request" };
 const GENERIC_NOT_FOUND = { error: "not_found" };
 const GENERIC_RATE_LIMIT = { error: "rate_limited" };
+const GLOBAL_LIMIT_KEY = createHash("sha256").update("order-lookup-global-rate-limit-v1").digest("hex");
 
 export interface OrderAccessDatabase {
   queryRows(text: string, values?: readonly unknown[]): Promise<unknown[]>;
@@ -76,23 +77,59 @@ function validString(value: unknown, maximum: number): value is string {
 }
 
 function orderKey(orderNumber: string): string {
-  return createHash("sha256").update(orderNumber).digest("hex");
+  const key = createHash("sha256").update(orderNumber).digest("hex");
+  // Preserve existing per-order keys except for the reserved global digest.
+  return key === GLOBAL_LIMIT_KEY
+    ? createHash("sha256").update("order-key-collision:").update(orderNumber).digest("hex")
+    : key;
 }
 
-// This upsert serializes attempts for a key. Active locks are not extended and
-// requests made during a lock do not increment the counter.
+// A single reserved digest row caps all public lookups in a fixed 15-minute window.
+export const RECORD_GLOBAL_ATTEMPT_SQL = `
+INSERT INTO order_lookup_attempts (order_key, attempt_count, window_started_at, last_attempt_at, locked_until, updated_at)
+VALUES ($1, 1, now(), now(), NULL, now())
+ON CONFLICT (order_key) DO UPDATE SET
+  attempt_count = CASE
+    WHEN order_lookup_attempts.window_started_at <= now() - interval '15 minutes' THEN 1
+    WHEN order_lookup_attempts.attempt_count < 300 THEN order_lookup_attempts.attempt_count + 1
+    ELSE order_lookup_attempts.attempt_count
+  END,
+  window_started_at = CASE
+    WHEN order_lookup_attempts.window_started_at <= now() - interval '15 minutes' THEN now()
+    ELSE order_lookup_attempts.window_started_at
+  END,
+  last_attempt_at = CASE
+    WHEN order_lookup_attempts.window_started_at <= now() - interval '15 minutes'
+      OR order_lookup_attempts.attempt_count < 300 THEN now()
+    ELSE order_lookup_attempts.last_attempt_at
+  END,
+  locked_until = CASE
+    WHEN order_lookup_attempts.window_started_at <= now() - interval '15 minutes' THEN NULL
+    WHEN order_lookup_attempts.attempt_count < 300 THEN NULL
+    ELSE order_lookup_attempts.window_started_at + interval '15 minutes'
+  END,
+  updated_at = CASE
+    WHEN order_lookup_attempts.window_started_at <= now() - interval '15 minutes'
+      OR order_lookup_attempts.attempt_count < 300 THEN now()
+    ELSE order_lookup_attempts.updated_at
+  END
+RETURNING locked_until IS NULL AS allowed,
+          attempt_count = 1 AS new_window`;
+
+// Active locks are not extended. Fixed per-order windows expire 15 minutes
+// after the first attempt, not 15 minutes after the most recent attempt.
 export const RECORD_ATTEMPT_SQL = `
 INSERT INTO order_lookup_attempts (order_key, attempt_count, window_started_at, last_attempt_at, locked_until, updated_at)
 VALUES ($1, 1, now(), now(), NULL, now())
 ON CONFLICT (order_key) DO UPDATE SET
   attempt_count = CASE
     WHEN order_lookup_attempts.locked_until > now() THEN order_lookup_attempts.attempt_count
-    WHEN order_lookup_attempts.last_attempt_at <= now() - interval '15 minutes' THEN 1
+    WHEN order_lookup_attempts.window_started_at <= now() - interval '15 minutes' THEN 1
     ELSE LEAST(order_lookup_attempts.attempt_count + 1, 5)
   END,
   window_started_at = CASE
     WHEN order_lookup_attempts.locked_until > now() THEN order_lookup_attempts.window_started_at
-    WHEN order_lookup_attempts.last_attempt_at <= now() - interval '15 minutes' THEN now()
+    WHEN order_lookup_attempts.window_started_at <= now() - interval '15 minutes' THEN now()
     ELSE order_lookup_attempts.window_started_at
   END,
   last_attempt_at = CASE
@@ -101,7 +138,7 @@ ON CONFLICT (order_key) DO UPDATE SET
   END,
   locked_until = CASE
     WHEN order_lookup_attempts.locked_until > now() THEN order_lookup_attempts.locked_until
-    WHEN order_lookup_attempts.last_attempt_at <= now() - interval '15 minutes' THEN NULL
+    WHEN order_lookup_attempts.window_started_at <= now() - interval '15 minutes' THEN NULL
     WHEN order_lookup_attempts.attempt_count + 1 >= 5 THEN now() + interval '15 minutes'
     ELSE NULL
   END,
@@ -110,7 +147,8 @@ RETURNING locked_until IS NOT NULL AND locked_until > now() AS locked`;
 
 export const CLEANUP_ATTEMPTS_SQL = `DELETE FROM order_lookup_attempts
 WHERE updated_at < now() - interval '24 hours'
-  AND (locked_until IS NULL OR locked_until <= now())`;
+  AND (locked_until IS NULL OR locked_until <= now())
+  AND order_key <> $1`;
 
 async function status(database: OrderAccessDatabase, req: IncomingMessage, res: ServerResponse): Promise<void> {
   const contentType = req.headers["content-type"];
@@ -135,9 +173,17 @@ async function status(database: OrderAccessDatabase, req: IncomingMessage, res: 
 
   const orderNumber = (body["orderNumber"] as string).trim();
   const telephoneNumber = (body["telephoneNumber"] as string).trim();
+  const [globalAttempt] = await database.queryRows(RECORD_GLOBAL_ATTEMPT_SQL, [GLOBAL_LIMIT_KEY]);
+  if (record(globalAttempt)?.["allowed"] !== true) {
+    sendJson(res, 429, GENERIC_RATE_LIMIT);
+    return;
+  }
   const key = orderKey(orderNumber);
   const [attemptValue] = await database.queryRows(RECORD_ATTEMPT_SQL, [key]);
-  await database.queryRows(CLEANUP_ATTEMPTS_SQL);
+  if (record(globalAttempt)?.["new_window"] === true) {
+    // A single bounded cleanup per global window avoids rescanning on every hit.
+    await database.queryRows(CLEANUP_ATTEMPTS_SQL, [GLOBAL_LIMIT_KEY]);
+  }
   if (record(attemptValue)?.["locked"] === true) {
     sendJson(res, 429, GENERIC_RATE_LIMIT);
     return;
