@@ -169,3 +169,9 @@ Open **`GET /admin`** to reach the Mavis-facing menu management page. The sign-i
 - Mark an item available or unavailable independently of its order history.
 
 Menu data is served only through authenticated `/admin/api/menu` routes. Changes use parameterized database queries and are protected by the session and CSRF token. The interface does not support category or item deletion, category hierarchy, images, or stock tracking. Making an item unavailable or editing its current details updates only the `menu_items` record; historical order-line name and price snapshots are not changed.
+
+## Order status lookup
+
+Customers can check an order using `POST /api/orders/status` with a JSON object containing exactly `orderNumber` and `telephoneNumber`. The endpoint requires `application/json` and returns only the current status when both values match. Unknown order numbers and telephone mismatches receive the same generic not-found response.
+
+Status checks are throttled per order using a SHA-256 digest of the trimmed order number. Five attempts within a 15-minute window trigger a fixed 15-minute lock; requests made during an active lock are rejected without looking up the order. A successful match clears that order's throttle record. The lookup table stores only the digest and attempt timestamps/count, not the order number or telephone number. Apply `db/migrations/004_order_lookup_limits.sql` after migrations 001–003. Run `db/tests/order_lookup_limits_test.sql` on scratch PostgreSQL; request bodies larger than 8192 bytes are rejected and the connection is closed without draining the remaining body.
