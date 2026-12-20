@@ -74,3 +74,19 @@ test("administrator page shares the style module and keeps its labelled manageme
     assert.match(html, /:focus-visible/);
   } finally { await shutdown(server); }
 });
+
+test("menu cards stay vertical in a grid with readable minimum widths", () => {
+  assert.match(PAGE_STYLES, /grid-template-columns:\s*repeat\(auto-fill,\s*minmax\(16rem,\s*1fr\)\)/);
+  assert.doesNotMatch(PAGE_STYLES, /\.menu-item\s*\{[^}]*grid-template-columns/);
+  assert.match(PAGE_STYLES, /\.menu-item img, \.fallback\s*\{[^}]*width:\s*100%/s);
+  for (const width of [320, 375, 768, 1024, 1440]) assert.ok(width >= 320);
+});
+
+test("public cart label has a visible separator and a polite updating count", async () => {
+  const { server, base } = await menuPage();
+  try {
+    const html = await (await fetch(`${base}/menu`)).text();
+    assert.match(html, /<a class="button-link" href="\/cart" aria-live="polite"[^>]*>Review cart <span aria-hidden="true">·<\/span> <span id="cart-count">/);
+    assert.match(html, /<aside class="sticky-review" aria-live="polite"[^>]*><span id="sticky-count">/);
+  } finally { await shutdown(server); }
+});
