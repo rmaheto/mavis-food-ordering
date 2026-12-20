@@ -33,7 +33,7 @@ const ready = async (): Promise<boolean> => (await database.ready()) && (await s
 const auth = createAdminAuth(database);
 const routes = defaultRoutes(ready);
 for (const [key, handler] of auth.routes) routes.set(key, handler);
-for (const [key, handler] of createMenuRoutes(database)) routes.set(key, handler);
+for (const [key, handler] of createMenuRoutes(database, config.imageBaseUrl)) routes.set(key, handler);
 for (const [key, handler] of createOrderAccessRoutes(database)) routes.set(key, handler);
 const server = createApp(routes, auth.authorize);
 server.once("error", () => {
