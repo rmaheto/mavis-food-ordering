@@ -216,7 +216,9 @@ export function createAdminAuth(database: AuthDatabase, now: () => number = Date
 
   const authorize = async (req: IncomingMessage, res: ServerResponse): Promise<boolean> => {
     const path = (req.url ?? "/").split("?")[0] ?? "/";
-    if (path === SIGN_IN_PATH || !(path === "/admin" || path.startsWith("/admin/"))) return true;
+    // The menu shell contains no account or menu data and must be available
+    // before sign-in. Its API and all other /admin paths remain protected.
+    if (path === SIGN_IN_PATH || (path === "/admin" && req.method === "GET") || !(path === "/admin" || path.startsWith("/admin/"))) return true;
     const token = cookieValue(req);
     if (token === undefined) {
       sendJson(res, 401, GENERIC_FAILURE);

@@ -8,11 +8,11 @@ This repository contains the application and its deployment foundation. Terrafor
 
 ## Core data model (database schema)
 
-The schema targets PostgreSQL, the engine configured for the database in `infra/terraform/`. It is a schema artifact only: it does not include application runtime code, a migration runner, or any deployment. The migrations are not applied to any database by this repository; applying them to a live or managed database is separate work.
+The schema targets PostgreSQL, the engine configured for the database in `infra/terraform/`. The migrations and application runtime are separate concerns; migrations are applied deliberately, not by HTTP start-up.
 
 | File | Purpose |
 | --- | --- |
-| `db/migrations/001_core_data_model.sql` | Numbered, plain SQL migration creating `categories`, `menu_items`, `orders`, `order_lines`, `settings` and `admin_users`. |
+| `db/migrations/001_core_data_model.sql` | Numbered SQL migration creating `categories`, `menu_items`, `orders`, `order_lines`, `settings` and `admin_users`. |
 | `db/migrations/002_protect_settings_singleton.sql` | Append-only migration that refuses `DELETE` and `TRUNCATE` on `settings` and adds the fail-closed `ordering_status` view. |
 | `db/tests/core_data_model_test.sql` | Standalone SQL test script checking constraints, uniqueness, delete protection, order-line snapshots, settings protection and the fail-closed ordering contract. |
 
@@ -20,26 +20,20 @@ Migrations are append-only: an applied migration is never edited, and later chan
 
 Design notes:
 
-- **Money is stored as integer pence** (`price_pence`, `unit_price_pence`, `total_pence`). All future application code and integrations must use the same convention. No payment fields, delivery pricing or customer accounts are modelled.
-- **Orders** have a unique `order_number` (uniqueness only; the generation strategy belongs to the application), a `status` limited to `Pending Acceptance` (the default), `Confirmed`, `Preparing`, `Ready`, `Completed` and `Declined`, customer name, phone, optional email, `fulfilment_method` (`collection` or `delivery`), instructions, total and timestamps. Delivery orders require address line, town/city and postcode; collection orders must leave all three empty.
-- **Order lines** store a snapshot of the item name, unit price and quantity at submission. They reference `menu_items` with `ON DELETE RESTRICT`, so a menu item used by any order cannot be hard-deleted; availability is a separate flag (`is_available`). Editing a menu item or making it unavailable never changes existing order lines.
-- **Categories** are flat (name and sort order). A menu item may have no category (`category_id` is nullable); whether every item must have one is left to the application. Deleting a category leaves its items uncategorised.
-- **Settings** is a singleton row holding the `ordering_enabled` flag. Migration 002 refuses `DELETE` and `TRUNCATE` on `settings` (SQLSTATE `23001`, `restrict_violation`); `UPDATE` is still allowed, so the flag stays manageable. **Admin users** hold a unique (case-insensitive) email, a password hash and an `is_active` flag; hashing and sign-in are application behavior.
+- **Money is stored as integer pence** (`price_pence`, `unit_price_pence`, `total_pence`). All application code and integrations use the same convention. No payment fields, delivery pricing or customer accounts are modelled.
+- **Orders** have a unique `order_number` (uniqueness only; generation belongs to the application), a status limited to `Pending Acceptance` (the default), `Confirmed`, `Preparing`, `Ready`, `Completed` and `Declined`, customer name, phone, optional email, `fulfilment_method` (`collection` or `delivery`), instructions, total and timestamps. Delivery orders require address line, town/city and postcode; collection orders must leave all three empty.
+- **Order lines** store a snapshot of the item name, unit price and quantity at submission. They reference `menu_items` with `ON DELETE RESTRICT`, so an item used by an order cannot be hard-deleted; availability is a separate flag (`is_available`). Editing a menu item or making it unavailable never changes existing order lines.
+- **Categories** are flat (name and sort order). A menu item may have no category in the schema (`category_id` is nullable); the admin menu interface requires a category when creating or saving an item. Categories are not deleted by that interface.
+- **Settings** is a singleton row holding the `ordering_enabled` flag. Migration 002 refuses `DELETE` and `TRUNCATE` on `settings` (SQLSTATE `23001`, `restrict_violation`); `UPDATE` is still allowed. **Admin users** hold a unique (case-insensitive) email, a password hash and an `is_active` flag.
 - Customer contact details are stored for fulfilment; retention and privacy requirements (e.g. UK GDPR) need to be confirmed separately.
 
 ### Ordering flag contract: fail closed
 
-If the settings row is missing, or cannot be read for any reason, **ordering is disabled, never enabled**. There is no application code in this repository yet, so the contract is stated here and expressed in the database:
-
-- Consumers should read the flag through the view `ordering_status`, which always returns exactly one row. Its `ordering_enabled` column is the value from the settings row, or `false` when no settings row exists.
-- Any error while reading the flag (connection failure, permission error, timeout, missing relation, unexpected result) must be treated by the application as "ordering disabled".
-- Consumers must not read `settings` directly and treat an empty result as enabled, and must not default to enabled.
-- The triggers on `settings` guard ordinary `DELETE` and `TRUNCATE` statements. They can be disabled by sufficiently privileged database roles (for example the table owner or a superuser), so they do not replace access control, and the view remains the fail-closed fallback.
-- The SQL tests verify the absent-row behavior of the database only. Handling of unreadable settings is an application responsibility that cannot be tested here.
+If the settings row is missing, or cannot be read for any reason, **ordering is disabled, never enabled**. Consumers should read through `ordering_status`, which always returns exactly one row and yields `false` when the settings row is absent. Any read error must be treated as "ordering disabled". Consumers must not interpret an empty result from `settings` as enabled. The triggers guard ordinary delete/truncate statements but can be disabled by sufficiently privileged database roles, so they do not replace access control.
 
 ### Validating on a scratch database
 
-On a clean scratch PostgreSQL database, apply the migrations in order and then run the tests (the test script runs in a transaction and rolls back its changes). The role used should own the tables, because the absent-row test temporarily disables a trigger on `settings`.
+On a clean scratch PostgreSQL database, apply the migrations in order and run the SQL tests. The test script runs in a transaction and rolls back its changes; the role should own the tables because one test temporarily disables a trigger.
 
 ```sh
 psql -v ON_ERROR_STOP=1 -f db/migrations/001_core_data_model.sql "$DATABASE_URL"
@@ -47,115 +41,75 @@ psql -v ON_ERROR_STOP=1 -f db/migrations/002_protect_settings_singleton.sql "$DA
 psql -v ON_ERROR_STOP=1 -f db/tests/core_data_model_test.sql "$DATABASE_URL"
 ```
 
-The test script prints a notice on success and raises an error on the first failed check.
-
 ## Architecture
 
 | Concern | Implementation |
 | --- | --- |
-| Application hosting and HTTPS | One AWS App Runner service running the caller-supplied Node.js and TypeScript image. The managed endpoint uses HTTPS. |
-| Database | Amazon RDS for PostgreSQL 16 in private subnets, encrypted, not publicly accessible, with automated backups. |
-| Database access | App Runner uses a VPC connector. The database security group accepts PostgreSQL traffic only from the application and one-off execution security groups. |
-| Database credentials | RDS manages the master credential and its Secrets Manager secret. A separate provisioning run creates application and migration roles and their secrets. App Runner reads only the application secret at runtime; the migration run reads only the migration secret. |
-| Database transport | The application and one-off runs use `DB_CA_FILE` and TLS with server certificate verification. RDS forces SSL through its parameter group. |
-| Private connectivity | Four private interface endpoints provide Secrets Manager, ECR API, ECR registry, and CloudWatch Logs connectivity. An S3 gateway endpoint serves the private route table. |
+| Application hosting and HTTPS | One AWS App Runner service running the caller-supplied Node.js and TypeScript image. |
+| Database | Amazon RDS for PostgreSQL 16 in private subnets, encrypted, with automated backups. |
+| Database access | App Runner uses a VPC connector. The database security group accepts traffic only from the application and one-off execution groups. |
+| Database credentials | RDS manages the master credential. Separate provisioning creates application and migration roles and secrets. App Runner reads only the application secret at runtime. |
+| Database transport | The application and one-off runs use `DB_CA_FILE` and TLS with server certificate verification. |
+| Private connectivity | Private endpoints provide Secrets Manager, ECR, CloudWatch Logs and S3 connectivity. |
 | Image storage and delivery | Private, encrypted, versioned S3 storage and CloudFront image delivery with origin access control. |
-| Application permissions | The App Runner instance role reads the application database secret and approved `app_secret_arns`; explicit denials protect the master and migration secrets. |
-| Deliberate database operations | ECS Fargate one-off runs provision roles and apply migrations inside the VPC, outside the App Runner service. |
+| Deliberate database operations | ECS Fargate one-off runs provision roles and apply migrations inside the VPC, outside App Runner. |
 
 ## Prerequisites
 
-- Terraform `>= 1.5` and AWS credentials available to Terraform through the standard AWS environment or profile mechanisms. Never commit credentials.
-- A reviewed Terraform backend, protected state and locking for shared use, an approved region, and non-secret environment values.
-- An application image available in ECR or ECR Public. The image listens on `app_port`, supports the runtime configuration below, includes the RDS CA bundle at `db_ca_file`, and passes the `/ready` health check.
-- Permissions for Terraform plan and apply, pushing the one-off image, starting deliberate ECS runs, and inspecting run status and logs. Operators do not read secret values.
-- A second-person review and approval of every plan before apply.
+- Terraform `>= 1.5` and AWS credentials available to Terraform through standard environment or profile mechanisms. Never commit credentials.
+- A reviewed Terraform backend, protected state and locking, approved region, and non-secret environment values.
+- An application image available in ECR or ECR Public. It listens on `app_port`, includes the RDS CA bundle, and passes the `/ready` health check.
+- Permissions for Terraform plan/apply, pushing the one-off image, starting deliberate ECS runs, and inspecting run status and logs. Operators do not read secret values.
+- A second-person review and approval of every plan.
 
-## Inputs
+## Inputs and runtime configuration
 
-All Terraform inputs are non-secret. See `infra/terraform/variables.tf` for defaults and descriptions.
+Terraform inputs are non-secret; see `infra/terraform/variables.tf`. Important inputs include `aws_region`, `project_name`, `environment`, `app_image_identifier`, `enable_app_runner`, resource sizing, `app_environment`, `app_secret_arns`, `db_ca_file`, database sizing, and backup and deletion-protection controls.
 
-| Variable | Purpose |
-| --- | --- |
-| `aws_region` | AWS region; default `eu-west-2`. |
-| `project_name`, `environment` | Resource naming and tags. |
-| `app_image_identifier` | Required full image reference including tag. |
-| `app_image_repository_type` | `ECR` or `ECR_PUBLIC`. |
-| `enable_app_runner` | Defaults to false; enable the service only after roles and migrations succeed. |
-| `app_port`, `app_cpu`, `app_memory`, `app_min_instances`, `app_max_instances`, `health_check_path` | App Runner port, sizing, scaling and health check settings. |
-| `app_environment` | Additional non-secret application environment values. Never put secrets here. |
-| `app_secret_arns` | Map of application environment variable names to existing Secrets Manager ARNs. Values remain in Secrets Manager. |
-| `db_ca_file`, `db_ca_cert_identifier`, `db_parameter_group_family` | CA bundle path and RDS PostgreSQL TLS settings. |
-| `app_db_role`, `migration_db_role` | Database role names created by the role provisioning run. |
-| `vpc_cidr` | VPC range. |
-| `db_name`, `db_username`, `db_engine_version`, `db_instance_class`, `db_allocated_storage` | Database name, bootstrap username, engine version and capacity. The bootstrap password is managed by RDS. |
-| `db_backup_retention_days`, `db_multi_az`, `db_deletion_protection`, `db_skip_final_snapshot` | Backup and resilience controls. Deletion protection defaults to enabled and final snapshots are retained by default. |
-
-## Environment provided to the application
-
-Terraform provides these runtime values. The application reads secret values using its instance role; it does not receive a database password in the environment.
-
-- `DB_HOST`, `DB_PORT`, `DB_NAME`, and `APP_REGION` are non-secret configuration.
-- `DB_SECRET_ARN` is the application database secret ARN, not the RDS master secret ARN.
-- `DB_CA_FILE` identifies the RDS CA bundle path, default `/etc/ssl/rds/global-bundle.pem`.
-- `IMAGE_BUCKET` and `IMAGE_BASE_URL` identify the private image bucket and CloudFront URL.
-- `app_secret_arns` entries are injected as App Runner runtime secrets using their configured ARNs.
-
-The application instance role retrieves the application credential from Secrets Manager at runtime and connects to PostgreSQL using TLS with CA verification. The role has no permission to read the master or migration secret. The separate migration run uses `MIGRATION_DB_SECRET_ARN` and its dedicated task role. The role provisioning run alone reads the RDS managed master credential and writes the application and migration credentials. No human handles a database password.
+Terraform supplies `DB_HOST`, `DB_PORT`, `DB_NAME`, `APP_REGION`, `DB_SECRET_ARN`, and `DB_CA_FILE`. `IMAGE_BUCKET` and `IMAGE_BASE_URL` identify image storage/delivery. Secret values are retrieved at runtime from Secrets Manager using the instance role; passwords do not belong in environment variables. App Runner cannot read the master or migration secret.
 
 ## Terraform and staged deployment
 
-Use the complete [provisioning and rollback runbook](infra/terraform/RUNBOOK.md) for plan review, image publishing, ECS JSON input examples, verification, failure recovery and rollback. The workflow is deliberately staged:
+Follow the full [provisioning and rollback runbook](infra/terraform/RUNBOOK.md) for approvals, image publishing, ECS JSON examples, verification, failure recovery and rollback. The staged workflow is:
 
-1. Initialize, format-check, validate and plan from `infra/terraform`. Set `enable_app_runner` to false in the variables file. Have a second person review the plan for database replacements, secret value resources, IAM scope, endpoints and security groups. Apply only the approved plan.
-2. Build and push the role provisioning and migration image to the `task_repository_url` output using a unique immutable tag. Set `app_image_identifier` to the reviewed image reference.
-3. Start the role provisioning Fargate run in the private subnets using `role_provisioning_task_definition_arn`, `task_cluster_name` and `task_security_group_id`. Wait for completion and verify its exit code and logs without reading secret values.
-4. Start the migration run using `migration_task_definition_arn` and the same private network outputs. Confirm migration completion before proceeding.
-5. Set `enable_app_runner` to true in the variables file. Review the new plan independently, confirm its App Runner service and VPC connector changes, and apply only after approval.
+1. Initialize, format-check, validate and plan from `infra/terraform` with `enable_app_runner` false. Have a second person review the plan; apply only the approved plan.
+2. Build and push the role-provisioning and migration image with a unique immutable tag.
+3. Start the role-provisioning Fargate run in private subnets; verify completion and logs without reading secret values.
+4. Start the migration run and confirm completion.
+5. Enable App Runner, review its plan independently, and apply after approval.
 
-The migration container command is `node src/migration.ts`; the application starts with the Dockerfile command. Migration reruns validate checksums and apply pending migrations only. Applied migrations are not rolled back by Terraform. Use immutable image tags and reviewed plans for subsequent releases as well.
+The migration command is `node src/migration.ts`; migrations apply deliberately, never during HTTP start-up. Migration reruns validate checksums and apply pending migrations only. Applied migrations are not rolled back by Terraform.
 
-## Outputs
+## Outputs, state and safeguards
 
-- `service_url` is the HTTPS service URL when App Runner is enabled, otherwise null.
-- `image_delivery_url` and `image_bucket_name` identify image delivery resources.
-- `database_endpoint`, `database_port`, `database_name`, and `vpc_id` are non-secret connection and network references.
-- `database_secret_arn` identifies the RDS managed master secret. Do not retrieve its value; only the provisioning task role may read it.
-- `app_database_secret_arn` and `migration_database_secret_arn` identify the dedicated role credentials.
-- `app_instance_role_arn` identifies the App Runner instance role.
-- `task_repository_url`, `task_cluster_name`, `role_provisioning_task_definition_arn`, `migration_task_definition_arn`, `private_subnet_ids`, and `task_security_group_id` support deliberate one-off runs.
+`service_url` is the HTTPS App Runner URL when enabled. Other outputs identify image delivery, database/network resources, secret ARNs, application role and one-off task resources. The master secret ARN is a reference only; do not retrieve its value.
 
-## State and secret handling
+Terraform state is stored in a separate encrypted S3 bucket/key for each environment with native locking. Restrict state access; no secret values belong in state. Use immutable image tags and reviewed plans. RDS deletion protection, `prevent_destroy`, secret recovery windows, automated backups and a recovery plan are safeguards, not substitutes for operational review. Never disable safeguards or destroy resources without an approved recovery plan.
 
-- Terraform state is stored in a separate S3 bucket and key for each environment, encrypted with the bootstrap KMS key and protected by native lock files. Never share keys or use workspaces; follow [runbook section 16](infra/terraform/RUNBOOK.md#16-terraform-remote-state).
-- Apply the separate bootstrap with local state first, protect that small state file, then create a local real backend configuration from its outputs and initialize the main root. Never commit the real backend file.
-- S3 versioning provides state history and recovery. Restore the required earlier object version, then require a reviewed plan with no unexpected change; see [runbook section 16](infra/terraform/RUNBOOK.md#16-terraform-remote-state).
-- State reveals resource details and ARNs. Restrict read access to authorized infrastructure operators; no secret values belong in state.
-- RDS manages the master credential in Secrets Manager. Terraform exposes only its ARN. Application and migration secret values are written by the role provisioning run and are not stored as Terraform values.
-- Operators do not read or copy secret values. Keep logs, plan artifacts, and audit records free of credentials.
-
-## Operations and safeguards
-
-The database uses `prevent_destroy` and RDS deletion protection. Secret resources have a seven day recovery window. Neither safeguard replaces backup and recovery planning. Applied migrations and committed credential rotations are not reversible; follow the runbook to recover safely. Do not disable safeguards or destroy resources without a separately approved recovery plan.
-
-The VPC connector routes App Runner outbound traffic through private subnets. Check the Secrets Manager, ECR API, ECR registry and CloudWatch Logs interface endpoints and the S3 gateway endpoint before diagnosing connectivity. The `/ready` endpoint confirms a database response, while `/` is a liveness response. Cost, capacity, backup retention, recovery objectives, and availability settings such as `db_multi_az` require environment-specific review.
-
-Data retention and privacy requirements (e.g. UK GDPR) need to be confirmed separately.
+The VPC connector sends App Runner outbound traffic through private subnets. Check required interface and S3 endpoints before diagnosing connectivity. `/ready` confirms a database response and `/` is a liveness response. Cost, capacity, backup retention, recovery objectives, residency and privacy requirements require environment-specific review.
 
 ## Administrator authentication
 
-Administrator sign-in is available at `POST /admin/api/sign-in`; sign-out is `POST /admin/api/sign-out`, and an authenticated administrator can create another administrator with `POST /admin/api/admins`. Requests and responses use JSON. There is no default administrator and no public registration route, so the first administrator must be provisioned through a separately authorized operational process.
+Administrator sign-in is `POST /admin/api/sign-in`; sign-out is `POST /admin/api/sign-out`, and an authenticated administrator can create another administrator with `POST /admin/api/admins`. Requests and responses use JSON. There is no default administrator or public registration route; the first administrator is provisioned through a separately authorized operational process.
 
-Passwords are stored as salted scrypt hashes. Sessions use opaque random cookie tokens; only SHA-256 token hashes are stored in PostgreSQL. The cookie is scoped to `/admin` and uses `HttpOnly`, `Secure`, and `SameSite=Strict`. State-changing admin requests require the `x-csrf-token` returned by sign-in. All `/admin` paths except the sign-in endpoint are authenticated before route dispatch.
+Passwords are stored as salted scrypt hashes. Sessions use opaque random cookie tokens; only SHA-256 token hashes are stored in PostgreSQL. The cookie is scoped to `/admin` and uses `HttpOnly`, `Secure`, and `SameSite=Strict`. State-changing admin requests require the `x-csrf-token` returned by sign-in. The sole unauthenticated page exception is `GET /admin`, which serves a static sign-in shell; menu data and all other admin paths remain authenticated.
 
-Failed sign-ins are keyed by normalized email only. Five failures trigger a 15-minute lock. On failed sign-in the application removes attempts older than 24 hours only when no lock remains active; successful sign-in removes expired sessions. Apply `db/migrations/003_admin_auth.sql` after the existing migrations and run `db/tests/admin_auth_test.sql` against a scratch PostgreSQL database.
+Failed sign-ins are keyed by normalized email. Five failures trigger a 15-minute lock. On failed sign-in, attempts older than 24 hours are removed only if no lock remains active; successful sign-in removes expired sessions. Apply `db/migrations/003_admin_auth.sql` after the existing migrations and run `db/tests/admin_auth_test.sql` against a scratch PostgreSQL database.
+
+## Admin menu and categories
+
+Open **`GET /admin`** to reach the Mavis-facing menu management page. The sign-in shell is available before authentication and contains no menu data. After signing in with an administrator account, the page lets Mavis:
+
+- Create and edit food items with a name, description, ingredients, GBP price, required category, and availability.
+- Create categories, rename them, and change their order using move-up and move-down controls. Categories are a flat list.
+- Mark an item available or unavailable independently of its order history.
+
+Menu data is served only through authenticated `/admin/api/menu` routes. Changes use parameterized database queries and are protected by the session and CSRF token. The interface does not support category or item deletion, category hierarchy, images, or stock tracking. Making an item unavailable or editing its current details updates only the `menu_items` record; historical order-line name and price snapshots are not changed.
 
 ## First administrator
 
-Run the command deliberately from the application image with `node src/create-admin.ts`. It creates the first administrator only; it does not start an HTTP listener, and the application does not run it at startup.
+Run deliberately from the application image with `node src/create-admin.ts`. It creates the first administrator only; it does not start an HTTP listener, and the application does not run it at startup.
 
-Set `ADMIN_EMAIL` to the administrator's email address. Create a Secrets Manager secret beforehand whose value is a JSON object with a `password` field, then set `ADMIN_PASSWORD_SECRET_ARN` to that secret's ARN. The password must contain 12 to 1024 characters. Do not put the password in environment variables or command-line arguments. The command reads the secret at runtime, uses the application database secret and verified PostgreSQL TLS connection, and never writes to Secrets Manager.
+Set `ADMIN_EMAIL` to the administrator's email. Create a Secrets Manager secret beforehand whose value is a JSON object with a `password` field, then set `ADMIN_PASSWORD_SECRET_ARN` to its ARN. The password must contain 12 to 1024 characters. Do not place it in environment variables or command-line arguments. The command reads the secret at runtime, uses the application database secret and verified PostgreSQL TLS connection, and never writes to Secrets Manager.
 
-Running the command requires the database migrations to be applied and the application database role to have permission to create administrator records. An existing administrator with the same normalized email is reported as already provisioned; if another administrator exists, sign in and create any further administrators through the administrator interface.
-
-Before this command can run in a deployed environment, an ECS run definition, IAM permission to read the administrator password secret, and runbook steps for running the command in AWS are still required.
+Running the command requires migrations to be applied and the application database role to have permission to create administrator records. An existing administrator with the same normalized email is reported as already provisioned; further administrators can be created through the signed-in admin interface. A deployed ECS run definition, IAM permission to read the administrator password secret, and runbook steps for running this command in AWS remain operational prerequisites.
