@@ -164,9 +164,9 @@ async function insertOrder(database: Database, orderNumber: string): Promise<voi
 }
 async function removeOrder(database: Database, orderNumber: string): Promise<void> {
   const key = createHash("sha256").update(orderNumber).digest("hex");
-  // The integration identity may delete lookup state but is intentionally not
-  // authorized to delete order records. The synthetic, uniquely named order
-  // remains confined to the disposable scratch database.
+  // Release any test lock after all lock assertions have completed so cleanup
+  // removes only an expired state row and does not alter production lock behavior.
+  await database.queryRows("UPDATE order_lookup_attempts SET locked_until = now() WHERE order_key = $1", [key]);
   await database.queryRows("DELETE FROM order_lookup_attempts WHERE order_key = $1", [key]);
 }
 
