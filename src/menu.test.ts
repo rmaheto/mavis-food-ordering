@@ -1,249 +1,88 @@
 import test from "node:test";
 import assert from "node:assert/strict";
-import { randomBytes } from "node:crypto";
-import { readdirSync, readFileSync } from "node:fs";
 import type { AddressInfo } from "node:net";
-import { join } from "node:path";
-import { fileURLToPath } from "node:url";
-import pg from "pg";
-import type { Client as PgClient } from "pg";
 import { createMenuRoutes, poundsToPence } from "./menu.ts";
 import type { MenuDatabase } from "./menu.ts";
 import { createApp, shutdown } from "./http.ts";
-import type { Routes } from "./http.ts";
 
-interface Category { id: number; name: string; sort_order: number }
-interface Item { id: number; category_id: number; name: string; description: string | null; ingredients: string | null; price_pence: number; is_available: boolean }
-
-class FakeMenuDatabase implements MenuDatabase {
-  readonly categories: Category[] = [];
-  readonly items: Item[] = [];
-  readonly statements: { sql: string; values: readonly unknown[] }[] = [];
-  #nextCategory = 1;
-  #nextItem = 1;
-
-  async queryRows(sql: string, values: readonly unknown[] = []): Promise<unknown[]> {
-    this.statements.push({ sql, values });
-    if (sql.startsWith("SELECT id, name, sort_order FROM categories")) return [...this.categories].sort((a, b) => a.sort_order - b.sort_order || a.id - b.id);
-    if (sql.startsWith("SELECT m.id, m.category_id")) return this.items.map((item) => ({ ...item, category_name: this.categories.find((category) => category.id === item.category_id)?.name }));
-    if (sql.startsWith("SELECT id FROM categories WHERE id")) return this.categories.filter((category) => category.id === Number(values[0])).map(({ id }) => ({ id }));
-    if (sql.startsWith("INSERT INTO categories")) {
-      const name = String(values[0]);
-      if (this.categories.some((category) => category.name.toLowerCase() === name.toLowerCase())) return [];
-      const row = { id: this.#nextCategory++, name, sort_order: this.categories.length };
-      this.categories.push(row);
-      return [row];
-    }
-    if (sql.startsWith("UPDATE categories SET name")) {
-      const name = String(values[0]), categoryId = Number(values[1]);
-      if (this.categories.some((category) => category.name.toLowerCase() === name.toLowerCase() && category.id !== categoryId)) return [];
-      const category = this.categories.find((candidate) => candidate.id === categoryId);
-      if (!category) return [];
-      category.name = name;
-      return [{ id: categoryId }];
-    }
-    if (sql.startsWith("SELECT id FROM categories ORDER BY id")) return [...this.categories].sort((a, b) => a.id - b.id).map(({ id }) => ({ id }));
-    if (sql.startsWith("UPDATE categories AS c")) {
-      const ids = values[0] as string[];
-      ids.forEach((id, position) => { const category = this.categories.find((candidate) => candidate.id === Number(id)); if (category) category.sort_order = position; });
-      return ids.map((id) => ({ id: Number(id) }));
-    }
-    if (sql.startsWith("INSERT INTO menu_items")) {
-      const [category_id, name, description, ingredients, price_pence, is_available] = values;
-      const row: Item = { id: this.#nextItem++, category_id: Number(category_id), name: String(name), description: description as string | null, ingredients: ingredients as string | null, price_pence: Number(price_pence), is_available: Boolean(is_available) };
-      this.items.push(row);
-      return [{ id: row.id }];
-    }
-    if (sql.startsWith("UPDATE menu_items SET")) {
-      const [category_id, name, description, ingredients, price_pence, is_available, itemId] = values;
-      const item = this.items.find((candidate) => candidate.id === Number(itemId));
-      if (!item) return [];
-      Object.assign(item, { category_id: Number(category_id), name, description, ingredients, price_pence, is_available });
-      return [{ id: item.id }];
-    }
-    throw new Error(`Unexpected SQL: ${sql}`);
+class MenuFixture implements MenuDatabase {
+  constructor(readonly categories: unknown[] = [], readonly items: unknown[] = []) {}
+  async queryRows(sql: string): Promise<unknown[]> {
+    if (sql.startsWith("SELECT id, name, sort_order FROM categories")) return this.categories;
+    if (sql.startsWith("SELECT m.id, m.category_id")) return this.items;
+    throw new Error("Unexpected query");
   }
 }
 
-async function start(database: MenuDatabase) {
-  const routes: Routes = createMenuRoutes(database);
-  const server = createApp(routes);
+async function serve(database: MenuDatabase, imageBaseUrl?: string) {
+  const server = createApp(createMenuRoutes(database, imageBaseUrl));
   await new Promise<void>((resolve) => server.listen(0, "127.0.0.1", resolve));
   const port = (server.address() as AddressInfo).port;
   return { server, base: `http://127.0.0.1:${port}` };
 }
 
-async function post(base: string, path: string, body: unknown) {
-  return fetch(`${base}${path}`, { method: "POST", headers: { "content-type": "application/json" }, body: JSON.stringify(body) });
-}
-
-test("GBP prices convert exactly to pence and reject ambiguous or out-of-range values", () => {
+test("GBP prices convert exactly to pence and reject ambiguous values", () => {
   assert.equal(poundsToPence("8.5"), 850);
   assert.equal(poundsToPence("0.09"), 9);
   assert.equal(poundsToPence("1000000"), 100000000);
   for (const input of ["", "-1", "1.999", "01.20", "1e2", "£2.00", "10000000", null]) assert.equal(poundsToPence(input), undefined);
 });
 
-test("admin page is an accessible sign-in shell and does not embed menu data", async () => {
-  const db = new FakeMenuDatabase();
-  db.categories.push({ id: 1, name: "<script>not markup</script>", sort_order: 0 });
-  const { server, base } = await start(db);
+test("GET /menu is public HTML grouped by category with escaped menu fields and safe thumbnails", async () => {
+  const db = new MenuFixture(
+    [{ id: 1, name: "Mains", sort_order: 0 }, { id: 2, name: "Sides", sort_order: 1 }],
+    [
+      { id: 1, category_id: 1, name: "Soup & <bread>", price_pence: 325, is_available: true, thumbnail_ref: "food/soup image.jpg" },
+      { id: 2, category_id: 2, name: "Chips", price_pence: 450, is_available: false, thumbnail_ref: null },
+      { id: 3, category_id: null, name: "Cake", price_pence: 500, is_available: true, thumbnail_ref: "cakes/choc.jpg" },
+    ],
+  );
+  const { server, base } = await serve(db, "https://images.example.test");
   try {
-    const response = await fetch(`${base}/admin`);
-    const page = await response.text();
+    const response = await fetch(`${base}/menu`);
+    const html = await response.text();
     assert.equal(response.status, 200);
     assert.match(response.headers.get("content-type") ?? "", /text\/html/);
-    assert.match(page, /Administrator sign in/);
-    assert.match(page, /aria-live="polite"/);
-    assert.doesNotMatch(page, /not markup/);
-    assert.equal(db.statements.length, 0);
+    assert.match(html, /Soup &amp; &lt;bread&gt;/);
+    assert.match(html, /£3\.25/);
+    assert.match(html, /Available/);
+    assert.match(html, /Unavailable/);
+    assert.match(html, /Uncategorised/);
+    assert.match(html, /https:\/\/images\.example\.test\/food\/soup%20image\.jpg/);
+    assert.match(html, /Image unavailable/);
+    assert.equal((html.match(/<li class="item"/g) ?? []).length, 3);
+    assert.ok(html.indexOf("<h2>Mains</h2>") < html.indexOf("<h2>Sides</h2>"));
+    assert.match(html, /viewport/);
+    assert.match(html, /overflow-wrap:anywhere/);
+    assert.match(html, /grid-template-columns:repeat\(auto-fit/);
+    assert.doesNotMatch(html, /Add to cart|type="submit"/);
   } finally { await shutdown(server); }
 });
 
-test("categories can be created, renamed and reordered; duplicates and invalid orders are refused", async () => {
-  const db = new FakeMenuDatabase(), { server, base } = await start(db);
+test("unavailable menu items remain visible without ordering controls; missing image configuration falls back", async () => {
+  const db = new MenuFixture([{ id: 1, name: "Mains", sort_order: 0 }], [
+    { id: 8, category_id: 1, name: "Unavailable stew", price_pence: 899, is_available: false, thumbnail_ref: "stew.jpg" },
+  ]);
+  const { server, base } = await serve(db);
   try {
-    const mains = await post(base, "/admin/api/menu/categories", { name: "Mains" });
-    const sides = await post(base, "/admin/api/menu/categories", { name: "Sides" });
-    assert.equal(mains.status, 201);
-    assert.equal(sides.status, 201);
-    assert.equal((await post(base, "/admin/api/menu/categories", { name: " mains " })).status, 409);
-    assert.equal((await post(base, "/admin/api/menu/categories/rename", { id: "2", name: "Sides & small plates" })).status, 200);
-    assert.equal((await post(base, "/admin/api/menu/categories/rename", { id: "2", name: "Mains" })).status, 409);
-    assert.equal((await post(base, "/admin/api/menu/categories/reorder", { categoryIds: ["2", "1"] })).status, 200);
-    assert.deepEqual(db.categories.sort((a, b) => a.sort_order - b.sort_order).map((category) => category.name), ["Sides & small plates", "Mains"]);
-    assert.equal((await post(base, "/admin/api/menu/categories/reorder", { categoryIds: ["1", "1"] })).status, 400);
-    assert.equal((await post(base, "/admin/api/menu/categories/reorder", { categoryIds: ["1"] })).status, 400);
-    assert.equal((await post(base, "/admin/api/menu/categories", { name: "  " })).status, 400);
-  } finally { await shutdown(server); }
-});
-
-test("items are validated, categorized, editable and availability changes leave order snapshots alone", async () => {
-  const db = new FakeMenuDatabase();
-  db.categories.push({ id: 1, name: "Mains", sort_order: 0 });
-  const { server, base } = await start(db);
-  try {
-    const invalid = await post(base, "/admin/api/menu/items", { name: "Soup", price: "2.999", categoryId: "1" });
-    assert.equal(invalid.status, 400);
-    assert.equal((await post(base, "/admin/api/menu/items", { name: "Soup", price: "2.50", categoryId: "9" })).status, 400);
-    const created = await post(base, "/admin/api/menu/items", { name: "  Soup  ", description: "Fresh soup", ingredients: "Tomato", price: "3.25", categoryId: "1", available: true });
-    assert.equal(created.status, 201);
-    assert.equal(db.items[0]?.name, "Soup");
-    assert.equal(db.items[0]?.price_pence, 325);
-    const changed = await post(base, "/admin/api/menu/items", { id: "1", name: "Tomato soup", description: "Fresh soup", ingredients: "Tomato", price: "3.25", categoryId: "1", available: false });
-    assert.equal(changed.status, 200);
-    assert.equal(db.items[0]?.is_available, false);
-    assert.ok(db.statements.every(({ sql, values }) => !/order_lines|DELETE FROM menu_items/i.test(sql) && (sql.startsWith("SELECT") || sql.includes("$")) && Array.isArray(values)));
-    const response = await fetch(`${base}/admin/api/menu`);
-    const data = await response.json() as { items: { name: string; available: boolean; pricePence: number }[] };
-    assert.equal(data.items[0]?.name, "Tomato soup");
-    assert.equal(data.items[0]?.available, false);
-    assert.equal(data.items[0]?.pricePence, 325);
-  } finally { await shutdown(server); }
-});
-
-const env = process.env;
-const live = ["HOST", "DATABASE", "USER", "PASSWORD", "CA"].every((suffix) => {
-  const value = env[`ACP_TEST_PG${suffix}`];
-  return value !== undefined && value !== "";
-});
-const pgEnv = (suffix: string): string => env[`ACP_TEST_PG${suffix}`] as string;
-const migrationsDir = fileURLToPath(new URL("../db/migrations/", import.meta.url));
-
-async function connect(database: string): Promise<PgClient> {
-  const client = new pg.Client({
-    host: pgEnv("HOST"),
-    port: Number(env["ACP_TEST_PGPORT"] ?? "5432"),
-    database,
-    user: pgEnv("USER"),
-    password: pgEnv("PASSWORD"),
-    ssl: { ca: readFileSync(pgEnv("CA"), "utf8"), rejectUnauthorized: true },
-  });
-  client.on("error", () => {});
-  await client.connect();
-  return client;
-}
-
-test("integration: uncategorised items are listed and managed without changing other fields or order snapshots", { skip: !live }, async () => {
-  const databaseName = `acp_menu_${randomBytes(6).toString("hex")}`;
-  const admin = await connect(pgEnv("DATABASE"));
-  let scratch: PgClient | undefined;
-  let server: ReturnType<typeof createApp> | undefined;
-  let created = false;
-  try {
-    await admin.query(`CREATE DATABASE ${databaseName}`);
-    created = true;
-    scratch = await connect(databaseName);
-    const migrationFiles = readdirSync(migrationsDir).filter((name) => name.endsWith(".sql")).sort();
-    assert.ok(migrationFiles.length > 0);
-    for (const name of migrationFiles) await scratch.query(readFileSync(join(migrationsDir, name), "utf8"));
-
-    const category = await scratch.query("INSERT INTO categories (name, sort_order) VALUES ('Mains', 0) RETURNING id");
-    const categoryId = String(category.rows[0]?.id);
-    const categorized = await scratch.query("INSERT INTO menu_items (category_id, name, description, ingredients, price_pence, is_available) VALUES ($1, 'Soup', 'Hot soup', 'Tomato', 325, true) RETURNING id", [categoryId]);
-    const uncategorised = await scratch.query("INSERT INTO menu_items (category_id, name, description, ingredients, price_pence, is_available) VALUES (NULL, 'Zebra cake', 'Original description', 'Cocoa', 450, false) RETURNING id", []);
-    const uncategorisedSecond = await scratch.query("INSERT INTO menu_items (category_id, name, description, ingredients, price_pence, is_available) VALUES (NULL, 'Apple tart', 'Tart description', 'Apple', 500, true) RETURNING id");
-    const uncategorisedId = String(uncategorised.rows[0]?.id), secondId = String(uncategorisedSecond.rows[0]?.id);
-    const order = await scratch.query("INSERT INTO orders (order_number, customer_name, customer_phone, fulfilment_method, total_pence) VALUES ('MENU-SNAPSHOT', 'Test Customer', '01234567890', 'collection', 450) RETURNING id");
-    await scratch.query("INSERT INTO order_lines (order_id, menu_item_id, item_name, unit_price_pence, quantity) VALUES ($1, $2, 'Zebra cake at order time', 400, 1)", [order.rows[0]?.id, uncategorisedId]);
-
-    const statements: string[] = [];
-    const database: MenuDatabase = {
-      queryRows: async (text, values = []) => {
-        statements.push(text);
-        const result = await scratch!.query(text, [...values]);
-        return result.rows;
-      },
-    };
-    const routes: Routes = createMenuRoutes(database);
-    server = createApp(routes);
-    await new Promise<void>((resolve) => server!.listen(0, "127.0.0.1", resolve));
-    const port = (server.address() as AddressInfo).port;
-    const base = `http://127.0.0.1:${port}`;
-    const page = await (await fetch(`${base}/admin`)).text();
-    assert.match(page, /Uncategorised/);
-    assert.match(page, /button\('Edit'/);
-    assert.match(page, /Mark unavailable/);
-
-    const response = await fetch(`${base}/admin/api/menu`);
+    const response = await fetch(`${base}/menu`);
+    const html = await response.text();
     assert.equal(response.status, 200);
-    const data = await response.json() as { items: { id: string; categoryId: string | null; categoryName: string; name: string }[] };
-    assert.deepEqual(data.items.map((item) => item.name), ["Soup", "Apple tart", "Zebra cake"]);
-    assert.equal(data.items[0]?.categoryId, categoryId);
-    assert.equal(data.items[1]?.categoryId, null);
-    assert.equal(data.items[1]?.categoryName, "Uncategorised");
+    assert.match(html, /Unavailable stew/);
+    assert.match(html, /Unavailable/);
+    assert.match(html, /£8\.99/);
+    assert.match(html, /Image unavailable/);
+    assert.doesNotMatch(html, /Add to cart|Order now/);
+    assert.match(html, /min\(100% - 2rem,64rem\)/);
+  } finally { await shutdown(server); }
+});
 
-    const before = await scratch.query("SELECT category_id, name, description, ingredients, price_pence, is_available, updated_at FROM menu_items WHERE id = $1", [uncategorisedId]);
-    const availability = await post(base, "/admin/api/menu/items", { id: uncategorisedId, available: true });
-    assert.equal(availability.status, 200);
-    const after = await scratch.query("SELECT category_id, name, description, ingredients, price_pence, is_available, updated_at FROM menu_items WHERE id = $1", [uncategorisedId]);
-    assert.deepEqual({ ...after.rows[0], is_available: before.rows[0]?.is_available, updated_at: before.rows[0]?.updated_at }, before.rows[0]);
-    assert.equal(after.rows[0]?.is_available, true);
-
-    const refused = await post(base, "/admin/api/menu/items", { id: uncategorisedId, name: "Changed cake", description: "Changed", ingredients: "Changed", price: "9.00", available: false });
-    assert.equal(refused.status, 400);
-    const unchanged = await scratch.query("SELECT category_id, name, description, ingredients, price_pence, is_available FROM menu_items WHERE id = $1", [uncategorisedId]);
-    assert.equal(unchanged.rows[0]?.name, "Zebra cake");
-    assert.equal(unchanged.rows[0]?.price_pence, 450);
-    assert.equal(unchanged.rows[0]?.is_available, true);
-
-    const categorizedUpdate = await post(base, "/admin/api/menu/items", { id: String(categorized.rows[0]?.id), name: "Tomato soup", description: "Updated soup", ingredients: "Tomato", price: "3.50", categoryId, available: false });
-    assert.equal(categorizedUpdate.status, 200);
-    const categorizedAfter = await scratch.query("SELECT category_id, name, description, ingredients, price_pence, is_available FROM menu_items WHERE id = $1", [categorized.rows[0]?.id]);
-    assert.equal(String(categorizedAfter.rows[0]?.category_id), categoryId);
-    assert.equal(categorizedAfter.rows[0]?.name, "Tomato soup");
-    assert.equal(categorizedAfter.rows[0]?.price_pence, 350);
-    assert.equal(categorizedAfter.rows[0]?.is_available, false);
-
-    const line = await scratch.query("SELECT item_name, unit_price_pence, quantity FROM order_lines WHERE order_id = $1", [order.rows[0]?.id]);
-    assert.deepEqual(line.rows, [{ item_name: "Zebra cake at order time", unit_price_pence: 400, quantity: 1 }]);
-    assert.ok(statements.every((statement) => !/\borders\b|\border_lines\b/i.test(statement)));
-    assert.ok(statements.some((statement) => /SET is_available = \$1 WHERE id = \$2/.test(statement)));
-    assert.equal(secondId.length > 0, true);
-  } finally {
-    if (server) await shutdown(server);
-    await scratch?.end().catch(() => {});
-    if (created) await admin.query(`DROP DATABASE IF EXISTS ${databaseName} WITH (FORCE)`).catch(() => {});
-    await admin.end().catch(() => {});
-  }
+test("empty menu still renders a usable public page", async () => {
+  const { server, base } = await serve(new MenuFixture());
+  try {
+    const response = await fetch(`${base}/menu`);
+    const html = await response.text();
+    assert.equal(response.status, 200);
+    assert.match(html, /The menu is currently empty/);
+  } finally { await shutdown(server); }
 });

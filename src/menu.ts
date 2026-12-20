@@ -37,6 +37,58 @@ const PAGE = `<!doctype html>
 })();
 </script></body></html>`;
 
+function escapeHtml(value: unknown): string {
+  return String(value ?? "").replace(/[&<>"']/g, (char) => {
+    switch (char) {
+      case "&": return "&amp;";
+      case "<": return "&lt;";
+      case ">": return "&gt;";
+      case '"': return "&quot;";
+      case "'": return "&#39;";
+      default: return char;
+    }
+  });
+}
+
+function thumbnailUrl(base: string | undefined, reference: unknown): string | undefined {
+  if (base === undefined || typeof reference !== "string" || reference.length === 0 || reference.length > 2048) return undefined;
+  if (reference.startsWith("/") || reference.includes("\\") || /[\u0000-\u001f\u007f]/.test(reference)) return undefined;
+  const segments = reference.split("/");
+  if (segments.some((segment) => segment === "" || segment === "." || segment === "..")) return undefined;
+  return `${base}/${segments.map(encodeURIComponent).join("/")}`;
+}
+
+function publicPage(categories: Record<string, unknown>[], items: Record<string, unknown>[], imageBaseUrl?: string): string {
+  const groups = new Map<string, { title: string; items: Record<string, unknown>[] }>();
+  for (const category of categories) {
+    const key = String(category["id"]);
+    groups.set(key, { title: String(category["name"] ?? ""), items: [] });
+  }
+  const uncategorised: { title: string; items: Record<string, unknown>[] } = { title: "Uncategorised", items: [] };
+  for (const item of items) {
+    const key = item["category_id"] === null || item["category_id"] === undefined ? "" : String(item["category_id"]);
+    (groups.get(key) ?? uncategorised).items.push(item);
+  }
+  if (uncategorised.items.length > 0) groups.set("__uncategorised__", uncategorised);
+  const sections = [...groups.values()].map((group) => {
+    const cards = group.items.map((item) => {
+      const name = escapeHtml(item["name"]);
+      const pence = Number(item["price_pence"]);
+      const price = Number.isSafeInteger(pence) && pence >= 0 ? `£${(pence / 100).toFixed(2)}` : "Price unavailable";
+      const available = item["is_available"] === true;
+      const image = thumbnailUrl(imageBaseUrl, item["thumbnail_ref"]);
+      const picture = image === undefined
+        ? '<div class="thumbnail fallback" aria-label="Image unavailable">Image unavailable</div>'
+        : `<img class="thumbnail" src="${escapeHtml(image)}" alt="${name}" loading="lazy" decoding="async">`;
+      return `<li class="item"><div class="picture">${picture}</div><div class="details"><h3>${name}</h3><p class="price">${price}</p><p class="availability ${available ? "available" : "unavailable"}">${available ? "Available" : "Unavailable"}</p></div></li>`;
+    }).join("");
+    return `<section class="category"><h2>${escapeHtml(group.title)}</h2>${cards ? `<ul class="items">${cards}</ul>` : '<p class="empty">No items in this category yet.</p>'}</section>`;
+  }).join("");
+  return `<!doctype html><html lang="en"><head><meta charset="utf-8"><meta name="viewport" content="width=device-width,initial-scale=1"><meta name="description" content="Browse the current food menu."><title>Menu</title><style>
+*{box-sizing:border-box}html{overflow-x:hidden}body{margin:0;color:#25221f;background:#fff;font:16px/1.5 system-ui,-apple-system,BlinkMacSystemFont,"Segoe UI",sans-serif}main{width:min(100% - 2rem,64rem);margin:0 auto;padding:1rem 0 3rem}h1{font-size:clamp(2rem,7vw,3rem);line-height:1.1;margin:1.5rem 0}.category{border-top:1px solid #ddd;padding:1rem 0}.category h2{font-size:1.5rem;margin:.25rem 0 1rem}.items{list-style:none;padding:0;margin:0;display:grid;grid-template-columns:repeat(auto-fit,minmax(min(100%,18rem),1fr));gap:1rem}.item{min-width:0;display:flex;gap:1rem;align-items:center;border:1px solid #ddd;border-radius:.75rem;padding:.75rem}.picture{flex:0 0 clamp(5rem,24vw,8rem);width:clamp(5rem,24vw,8rem)}.thumbnail{display:block;width:100%;aspect-ratio:1;object-fit:cover;border-radius:.5rem;background:#f2f0ed}.fallback{display:grid;place-items:center;text-align:center;padding:.4rem;color:#555;font-size:.85rem}.details{min-width:0;overflow-wrap:anywhere}.details h3{font-size:1.1rem;line-height:1.25;margin:0 0 .35rem}.details p{margin:.2rem 0}.price{font-weight:700}.availability{font-weight:600}.available{color:#176b36}.unavailable{color:#8a2525}.empty{color:#555}@media(max-width:360px){main{width:calc(100% - 1.25rem)}.item{gap:.65rem;padding:.6rem}}
+</style></head><body><main><h1>Our menu</h1>${sections || '<p>The menu is currently empty.</p>'}</main></body></html>`;
+}
+
 function sendJson(res: ServerResponse, status: number, body: unknown): void {
   res.writeHead(status, { "content-type": "application/json; charset=utf-8", "cache-control": "no-store" });
   res.end(JSON.stringify(body));
@@ -91,6 +143,17 @@ async function getMenu(database: MenuDatabase, _req: IncomingMessage, res: Serve
   const categories = categoryRows.map((value) => { const row = record(value) ?? {}; return { id: String(row["id"]), name: row["name"], sortOrder: row["sort_order"] }; });
   const items = itemRows.map((value) => { const row = record(value) ?? {}; return { id: String(row["id"]), categoryId: row["category_id"] === null ? null : String(row["category_id"]), categoryName: row["category_name"] ?? "Uncategorised", name: row["name"], description: row["description"], ingredients: row["ingredients"], pricePence: row["price_pence"], available: row["is_available"] }; });
   sendJson(res, 200, { categories, items });
+}
+
+async function getPublicMenu(database: MenuDatabase, imageBaseUrl: string | undefined, res: ServerResponse): Promise<void> {
+  const [categoryRows, itemRows] = await Promise.all([
+    database.queryRows("SELECT id, name, sort_order FROM categories ORDER BY sort_order, id"),
+    database.queryRows("SELECT m.id, m.category_id, m.name, m.price_pence, m.is_available, m.thumbnail_ref FROM menu_items m LEFT JOIN categories c ON c.id = m.category_id ORDER BY c.sort_order NULLS LAST, c.id NULLS LAST, m.name, m.id"),
+  ]);
+  const headers: Record<string, unknown>[] = categoryRows.map((row) => record(row) ?? {});
+  const items: Record<string, unknown>[] = itemRows.map((row) => record(row) ?? {});
+  res.writeHead(200, { "content-type": "text/html; charset=utf-8", "cache-control": "no-cache", "x-content-type-options": "nosniff", "referrer-policy": "no-referrer" });
+  res.end(publicPage(headers, items, imageBaseUrl));
 }
 
 async function saveItem(database: MenuDatabase, req: IncomingMessage, res: ServerResponse): Promise<void> {
@@ -156,8 +219,9 @@ async function reorderCategories(database: MenuDatabase, req: IncomingMessage, r
   sendJson(res, 200, { status: "updated" });
 }
 
-export function createMenuRoutes(database: MenuDatabase): Routes {
+export function createMenuRoutes(database: MenuDatabase, imageBaseUrl?: string): Routes {
   const routes: Routes = new Map();
+  routes.set(routeKey("GET", "/menu"), (_req, res) => getPublicMenu(database, imageBaseUrl, res));
   routes.set(routeKey("GET", "/admin"), (_req, res) => {
     res.writeHead(200, { "content-type": "text/html; charset=utf-8", "cache-control": "no-store", "x-content-type-options": "nosniff", "referrer-policy": "no-referrer" });
     res.end(PAGE);
