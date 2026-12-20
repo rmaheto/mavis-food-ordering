@@ -128,3 +128,14 @@ test("DB_HOST: characters other than letters, digits and hyphens are refused", (
     failure({ ...valid, DB_HOST: host }, "DB_HOST");
   }
 });
+
+test("IMAGE_BASE_URL is optional and accepts a clean HTTPS URL", () => {
+  assert.equal(loadConfig(valid).imageBaseUrl, undefined);
+  assert.equal(loadConfig({ ...valid, IMAGE_BASE_URL: "https://images.example.test/menu" }).imageBaseUrl, "https://images.example.test/menu");
+});
+
+test("IMAGE_BASE_URL rejects malformed, insecure, and trailing empty delimiters", () => {
+  for (const value of ["not a URL", "http://images.example.test", "https://user:pass@images.example.test", "https://images.example.test?", "https://images.example.test#"]) {
+    failure({ ...valid, IMAGE_BASE_URL: value }, "IMAGE_BASE_URL", value);
+  }
+});

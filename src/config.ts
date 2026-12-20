@@ -7,6 +7,7 @@ import { readFileSync } from "node:fs";
 export interface Config {
   readonly port: number;
   readonly region: string;
+  readonly imageBaseUrl?: string;
   readonly db: {
     readonly host: string;
     readonly port: number;
@@ -75,6 +76,23 @@ function parsePort(name: string, value: string): number {
   return port;
 }
 
+function optionalImageBaseUrl(env: NodeJS.ProcessEnv): string | undefined {
+  const value = env["IMAGE_BASE_URL"];
+  if (value === undefined) return undefined;
+  if (/[\s\u0000-\u001f\u007f]/.test(value) || value.endsWith("?") || value.endsWith("#")) {
+    throw new ConfigError("IMAGE_BASE_URL", "malformed");
+  }
+  try {
+    const url = new URL(value);
+    if (url.protocol !== "https:" || url.hostname === "" || url.username !== "" || url.password !== "" || url.search !== "" || url.hash !== "") {
+      throw new Error("invalid URL");
+    }
+    return value;
+  } catch {
+    throw new ConfigError("IMAGE_BASE_URL", "malformed");
+  }
+}
+
 export function loadConfig(env: NodeJS.ProcessEnv): Config {
   const host = hostname(env, "DB_HOST");
   const dbPort = parsePort("DB_PORT", required(env, "DB_PORT"));
@@ -84,5 +102,6 @@ export function loadConfig(env: NodeJS.ProcessEnv): Config {
   const region = matching(env, "APP_REGION", REGION, 32);
   const rawPort = env["PORT"];
   const port = rawPort === undefined ? DEFAULT_PORT : parsePort("PORT", rawPort);
-  return { port, region, db: { host, port: dbPort, name, secretArn, caFile, ca } };
+  const imageBaseUrl = optionalImageBaseUrl(env);
+  return { port, region, ...(imageBaseUrl === undefined ? {} : { imageBaseUrl }), db: { host, port: dbPort, name, secretArn, caFile, ca } };
 }

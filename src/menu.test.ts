@@ -13,7 +13,7 @@ import { createApp, shutdown } from "./http.ts";
 import type { Routes } from "./http.ts";
 
 interface Category { id: number; name: string; sort_order: number }
-interface Item { id: number; category_id: number; name: string; description: string | null; ingredients: string | null; price_pence: number; is_available: boolean }
+interface Item { id: number; category_id: number | null; name: string; description: string | null; ingredients: string | null; price_pence: number; is_available: boolean; thumbnail_ref?: string | null }
 
 class FakeMenuDatabase implements MenuDatabase {
   readonly categories: Category[] = [];
@@ -65,8 +65,8 @@ class FakeMenuDatabase implements MenuDatabase {
   }
 }
 
-async function start(database: MenuDatabase) {
-  const routes: Routes = createMenuRoutes(database);
+async function start(database: MenuDatabase, imageBaseUrl?: string) {
+  const routes: Routes = createMenuRoutes(database, imageBaseUrl);
   const server = createApp(routes);
   await new Promise<void>((resolve) => server.listen(0, "127.0.0.1", resolve));
   const port = (server.address() as AddressInfo).port;
@@ -240,6 +240,112 @@ test("integration: uncategorised items are listed and managed without changing o
     assert.ok(statements.every((statement) => !/\borders\b|\border_lines\b/i.test(statement)));
     assert.ok(statements.some((statement) => /SET is_available = \$1 WHERE id = \$2/.test(statement)));
     assert.equal(secondId.length > 0, true);
+  } finally {
+    if (server) await shutdown(server);
+    await scratch?.end().catch(() => {});
+    if (created) await admin.query(`DROP DATABASE IF EXISTS ${databaseName} WITH (FORCE)`).catch(() => {});
+    await admin.end().catch(() => {});
+  }
+});
+
+test("public GET /menu is unauthenticated HTML, escapes text, and omits private item fields", async () => {
+  const db = new FakeMenuDatabase();
+  db.categories.push({ id: 1, name: "<b>Soup & sides</b>", sort_order: 0 });
+  db.items.push({ id: 1, category_id: 1, name: "<script>Tea & toast</script>", description: "SECRET_DESCRIPTION", ingredients: "SECRET_INGREDIENTS", price_pence: 325, is_available: true });
+  const { server, base } = await start(db);
+  try {
+    const response = await fetch(`${base}/menu`);
+    const html = await response.text();
+    assert.equal(response.status, 200);
+    assert.match(response.headers.get("content-type") ?? "", /text\/html/);
+    assert.match(html, /&lt;b&gt;Soup &amp; sides&lt;\/b&gt;/);
+    assert.match(html, /&lt;script&gt;Tea &amp; toast&lt;\/script&gt;/);
+    assert.doesNotMatch(html, /<script>Tea/);
+    assert.doesNotMatch(html, /SECRET_DESCRIPTION|SECRET_INGREDIENTS/);
+    assert.match(html, /£3\.25 · Available/);
+    assert.equal(db.statements.length, 2);
+  } finally { await shutdown(server); }
+});
+
+test("public categories stay in stored order, uncategorised items are last, and long headings wrap", async () => {
+  const db = new FakeMenuDatabase();
+  db.categories.push({ id: 1, name: "Z".repeat(100), sort_order: 0 }, { id: 2, name: "Sides", sort_order: 1 });
+  db.items.push({ id: 1, category_id: 2, name: "Side", description: null, ingredients: null, price_pence: 100, is_available: true }, { id: 2, category_id: 1, name: "Main", description: null, ingredients: null, price_pence: 200, is_available: true }, { id: 3, category_id: null, name: "Cake", description: null, ingredients: null, price_pence: 300, is_available: true });
+  const { server, base } = await start(db);
+  try {
+    const html = await (await fetch(`${base}/menu`)).text();
+    assert.ok(html.indexOf("Z".repeat(100)) < html.indexOf("Sides"));
+    assert.ok(html.indexOf("Sides") < html.indexOf("Uncategorised"));
+    assert.match(html, /h2\{[^}]*overflow-wrap:anywhere/);
+    assert.match(html, /word-break:break-word/);
+  } finally { await shutdown(server); }
+});
+
+test("unavailable menu items remain visible without order controls, and an empty menu has a message", async () => {
+  const db = new FakeMenuDatabase();
+  db.categories.push({ id: 1, name: "Mains", sort_order: 0 });
+  db.items.push({ id: 1, category_id: 1, name: "Sold out stew", description: null, ingredients: null, price_pence: 400, is_available: false });
+  const { server, base } = await start(db);
+  try {
+    const html = await (await fetch(`${base}/menu`)).text();
+    assert.match(html, /Sold out stew/);
+    assert.match(html, /Unavailable/);
+    assert.doesNotMatch(html, /<button|<form|<a\b/i);
+  } finally { await shutdown(server); }
+  const empty = new FakeMenuDatabase(), started = await start(empty);
+  try {
+    const html = await (await fetch(`${started.base}/menu`)).text();
+    assert.match(html, /There are no menu items available right now\./);
+  } finally { await shutdown(started.server); }
+});
+
+test("public thumbnails use only safe references under the configured image base", async () => {
+  const db = new FakeMenuDatabase();
+  db.items.push(
+    { id: 1, category_id: null, name: "safe", description: null, ingredients: null, price_pence: 100, is_available: true, thumbnail_ref: "food/item-1.jpg" },
+    { id: 2, category_id: null, name: "absolute", description: null, ingredients: null, price_pence: 100, is_available: true, thumbnail_ref: "https://evil.test/x.jpg" },
+    { id: 3, category_id: null, name: "parent", description: null, ingredients: null, price_pence: 100, is_available: true, thumbnail_ref: "../x.jpg" },
+    { id: 4, category_id: null, name: "backslash", description: null, ingredients: null, price_pence: 100, is_available: true, thumbnail_ref: "..\\x.jpg" },
+    { id: 5, category_id: null, name: "encoded", description: null, ingredients: null, price_pence: 100, is_available: true, thumbnail_ref: "%2e%2e/x.jpg" },
+    { id: 6, category_id: null, name: "unsafe", description: null, ingredients: null, price_pence: 100, is_available: true, thumbnail_ref: "bad name.jpg" },
+  );
+  const { server, base } = await start(db, "https://images.example.test/assets/");
+  try {
+    const html = await (await fetch(`${base}/menu`)).text();
+    assert.match(html, /src="https:\/\/images\.example\.test\/assets\/food\/item-1\.jpg"/);
+    assert.equal((html.match(/class="fallback"/g) ?? []).length, 5);
+    assert.doesNotMatch(html, /evil\.test|%2e|\.\.\\x/);
+    assert.equal((await fetch(`${base}/menu`, { method: "POST" })).status, 404);
+  } finally { await shutdown(server); }
+});
+
+test("integration: public menu route renders migrated PostgreSQL menu in a unique scratch database", { skip: !live }, async () => {
+  const databaseName = `acp_public_menu_${randomBytes(6).toString("hex")}`;
+  const admin = await connect(pgEnv("DATABASE"));
+  let scratch: PgClient | undefined;
+  let server: ReturnType<typeof createApp> | undefined;
+  let created = false;
+  try {
+    await admin.query(`CREATE DATABASE ${databaseName}`);
+    created = true;
+    scratch = await connect(databaseName);
+    const migrationFiles = readdirSync(migrationsDir).filter((name) => name.endsWith(".sql")).sort();
+    assert.ok(migrationFiles.length > 0);
+    for (const name of migrationFiles) await scratch.query(readFileSync(join(migrationsDir, name), "utf8"));
+    const category = await scratch.query("INSERT INTO categories (name, sort_order) VALUES ($1, 0) RETURNING id", ["Integration mains"]);
+    await scratch.query("INSERT INTO menu_items (category_id, name, description, ingredients, price_pence, is_available, thumbnail_ref) VALUES ($1, $2, $3, $4, $5, $6, $7)", [category.rows[0]?.id, "Integration dish", "must not leak", "private ingredients", 875, false, "dish/thumb.jpg"]);
+    const database: MenuDatabase = { queryRows: async (text, values = []) => (await scratch!.query(text, [...values])).rows };
+    server = createApp(createMenuRoutes(database, "https://images.example.test"));
+    await new Promise<void>((resolve) => server!.listen(0, "127.0.0.1", resolve));
+    const port = (server.address() as AddressInfo).port;
+    const response = await fetch(`http://127.0.0.1:${port}/menu`);
+    const html = await response.text();
+    assert.equal(response.status, 200);
+    assert.match(html, /Integration mains/);
+    assert.match(html, /Integration dish/);
+    assert.match(html, /£8\.75 · Unavailable/);
+    assert.match(html, /https:\/\/images\.example\.test\/dish\/thumb\.jpg/);
+    assert.doesNotMatch(html, /must not leak|private ingredients/);
   } finally {
     if (server) await shutdown(server);
     await scratch?.end().catch(() => {});
