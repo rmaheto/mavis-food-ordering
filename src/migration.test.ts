@@ -270,8 +270,10 @@ test("integration: running the command opens no listener", { skip: !live }, asyn
   assert.equal(calls, 0);
 });
 
-test("integration: readiness needs version 2 applied and no unfinished row, and never migrates", { skip: !live }, async () => {
+test("integration: readiness needs the highest shipped version applied and no unfinished row, and never migrates", { skip: !live }, async () => {
   await withDatabase(async (scratch) => {
+    const highestShippedVersion = readMigrationFiles(DEFAULT_MIGRATIONS_DIR).at(-1)?.number;
+    assert.ok(highestShippedVersion !== undefined);
     const check = await scratch.open();
     const db = new Database(
       {
@@ -291,15 +293,16 @@ test("integration: readiness needs version 2 applied and no unfinished row, and 
       await run(scratch.env);
       assert.equal(await schemaReady(db), true);
       assert.equal(await db.ready(), true);
-      await check.query("UPDATE schema_migrations SET applied_at = NULL WHERE number = 2");
+      await check.query("UPDATE schema_migrations SET applied_at = NULL WHERE number = $1", [highestShippedVersion]);
       assert.equal(await schemaReady(db), false);
-      await check.query("DELETE FROM schema_migrations WHERE number = 2");
+      await check.query("DELETE FROM schema_migrations WHERE number = $1", [highestShippedVersion]);
       assert.equal(await schemaReady(db), false);
       await check.query(
-        "INSERT INTO schema_migrations (number, name, sha256, applied_at) VALUES (2, 'x', 'y', now())",
+        "INSERT INTO schema_migrations (number, name, sha256, applied_at) VALUES ($1, 'x', 'y', now())",
+        [highestShippedVersion],
       );
       assert.equal(await schemaReady(db), true);
-      await check.query("INSERT INTO schema_migrations (number, name, sha256) VALUES (3, 'z', 'y')");
+      await check.query("INSERT INTO schema_migrations (number, name, sha256) VALUES ($1, 'z', 'y')", [highestShippedVersion + 1]);
       assert.equal(await schemaReady(db), false);
     } finally {
       await db.close();
