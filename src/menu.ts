@@ -25,7 +25,7 @@ const PAGE = `<!doctype html>
  async function refresh(){const data=await api('/admin/api/menu');categories=data.categories;items=data.items;draw();}
  function draw(){const list=$('categories');list.replaceChildren();for(let i=0;i<categories.length;i++){const c=categories[i],li=document.createElement('li');li.append(document.createTextNode(c.name+' '));li.append(button('Rename',async()=>{const name=prompt('Category name',c.name);if(name===null)return;try{await api('/admin/api/menu/categories/rename','POST',{id:c.id,name});await refresh();message('Category renamed.');}catch(e){message(e.message);}}));if(i>0)li.append(button('Move up',()=>move(i,-1)));if(i<categories.length-1)li.append(button('Move down',()=>move(i,1)));list.append(li);}
  const select=$('itemForm').elements.categoryId, current=select.value;select.replaceChildren();const blank=document.createElement('option');blank.value='';blank.textContent='Choose a category';select.append(blank);for(const c of categories){const o=document.createElement('option');o.value=c.id;o.textContent=c.name;select.append(o);}if(categories.some(c=>c.id===current))select.value=current;
- const itemList=$('items');itemList.replaceChildren();for(const item of items){const li=document.createElement('li'),title=document.createElement('strong');title.textContent=item.name+' — £'+(item.pricePence/100).toFixed(2);li.append(title,document.createTextNode(' · '+item.categoryName+' · '+(item.available?'Available':'Unavailable')));if(item.description){const p=document.createElement('p');p.textContent=item.description;li.append(p);}li.append(button('Edit',()=>edit(item)),button(item.available?'Mark unavailable':'Mark available',async()=>{try{await api('/admin/api/menu/items','POST',{id:item.id,name:item.name,description:item.description||'',ingredients:item.ingredients||'',price:(item.pricePence/100).toFixed(2),categoryId:item.categoryId,available:!item.available});await refresh();message('Availability updated. Past orders are unchanged.');}catch(e){message(e.message);}}));itemList.append(li);}}
+ const itemList=$('items');itemList.replaceChildren();for(const item of items){const li=document.createElement('li'),title=document.createElement('strong');title.textContent=item.name+' — £'+(item.pricePence/100).toFixed(2);li.append(title,document.createTextNode(' · '+(item.categoryName||'Uncategorised')+' · '+(item.available?'Available':'Unavailable')));if(item.description){const p=document.createElement('p');p.textContent=item.description;li.append(p);}li.append(button('Edit',()=>edit(item)),button(item.available?'Mark unavailable':'Mark available',async()=>{try{await api('/admin/api/menu/items','POST',{id:item.id,available:!item.available});await refresh();message('Availability updated. Past orders are unchanged.');}catch(e){message(e.message);}}));itemList.append(li);}}
  async function move(index,delta){const next=categories.map(c=>c.id);[next[index],next[index+delta]]=[next[index+delta],next[index]];try{await api('/admin/api/menu/categories/reorder','POST',{categoryIds:next});await refresh();message('Category order saved.');}catch(e){message(e.message);}}
  function edit(item){const f=$('itemForm');f.elements.id.value=item.id;f.elements.name.value=item.name;f.elements.description.value=item.description||'';f.elements.ingredients.value=item.ingredients||'';f.elements.price.value=(item.pricePence/100).toFixed(2);f.elements.categoryId.value=item.categoryId;f.elements.available.checked=item.available;$('itemHeading').textContent='Edit food item';$('cancelEdit').hidden=false;f.scrollIntoView({behavior:'smooth'});}
  function reset(){const f=$('itemForm');f.reset();f.elements.id.value='';f.elements.available.checked=true;$('itemHeading').textContent='Add food item';$('cancelEdit').hidden=true;}
@@ -86,16 +86,24 @@ function sendBadRequest(res: ServerResponse): void { sendJson(res, 400, { error:
 async function getMenu(database: MenuDatabase, _req: IncomingMessage, res: ServerResponse): Promise<void> {
   const [categoryRows, itemRows] = await Promise.all([
     database.queryRows("SELECT id, name, sort_order FROM categories ORDER BY sort_order, id"),
-    database.queryRows("SELECT m.id, m.category_id, m.name, m.description, m.ingredients, m.price_pence, m.is_available, c.name AS category_name FROM menu_items m JOIN categories c ON c.id = m.category_id ORDER BY c.sort_order, c.id, m.name, m.id"),
+    database.queryRows("SELECT m.id, m.category_id, m.name, m.description, m.ingredients, m.price_pence, m.is_available, c.name AS category_name FROM menu_items m LEFT JOIN categories c ON c.id = m.category_id ORDER BY c.sort_order NULLS LAST, c.id NULLS LAST, m.name, m.id"),
   ]);
   const categories = categoryRows.map((value) => { const row = record(value) ?? {}; return { id: String(row["id"]), name: row["name"], sortOrder: row["sort_order"] }; });
-  const items = itemRows.map((value) => { const row = record(value) ?? {}; return { id: String(row["id"]), categoryId: String(row["category_id"]), categoryName: row["category_name"], name: row["name"], description: row["description"], ingredients: row["ingredients"], pricePence: row["price_pence"], available: row["is_available"] }; });
+  const items = itemRows.map((value) => { const row = record(value) ?? {}; return { id: String(row["id"]), categoryId: row["category_id"] === null ? null : String(row["category_id"]), categoryName: row["category_name"] ?? "Uncategorised", name: row["name"], description: row["description"], ingredients: row["ingredients"], pricePence: row["price_pence"], available: row["is_available"] }; });
   sendJson(res, 200, { categories, items });
 }
 
 async function saveItem(database: MenuDatabase, req: IncomingMessage, res: ServerResponse): Promise<void> {
   const body = await readJson(req);
   if (body === undefined) return sendBadRequest(res);
+  if (Object.keys(body).length === 2 && Object.hasOwn(body, "id") && Object.hasOwn(body, "available")) {
+    const itemId = id(body["id"]);
+    if (itemId === undefined || typeof body["available"] !== "boolean") return sendBadRequest(res);
+    const rows = await database.queryRows("UPDATE menu_items SET is_available = $1 WHERE id = $2 RETURNING id", [body["available"], itemId]);
+    if (rows.length === 0) { sendJson(res, 404, { error: "not_found" }); return; }
+    sendJson(res, 200, { id: itemId });
+    return;
+  }
   const name = text(body["name"], 200, true), description = text(body["description"] ?? "", 2000), ingredients = text(body["ingredients"] ?? "", 4000);
   const categoryId = id(body["categoryId"]), pricePence = poundsToPence(body["price"]);
   const itemId = body["id"] === undefined || body["id"] === "" ? undefined : id(body["id"]);
