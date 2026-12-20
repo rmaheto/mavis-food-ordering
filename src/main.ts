@@ -1,10 +1,10 @@
 import { ConfigError, loadConfig } from "./config.ts";
 import type { Config } from "./config.ts";
 import { Database } from "./database.ts";
+import { AdminAuth } from "./admin-auth.ts";
 import { createApp, defaultRoutes, installShutdown } from "./http.ts";
 import { schemaReady } from "./schema-readiness.ts";
 
-// Process entry point. Nothing else in src/ starts the server on import.
 let config: Config;
 try {
   config = loadConfig(process.env);
@@ -13,7 +13,6 @@ try {
   process.exit(1);
 }
 
-// Lazy: no secret is read and no connection is made until the first query.
 const database = new Database({
   host: config.db.host,
   port: config.db.port,
@@ -22,25 +21,18 @@ const database = new Database({
   secretArn: config.db.secretArn,
   region: config.region,
 });
-
-// Ready only when the database answers and the ledger shows the schema applied.
-// The schema check only reads; start-up never migrates.
+const auth = new AdminAuth(database);
 const ready = async (): Promise<boolean> => (await database.ready()) && (await schemaReady(database));
-
-const server = createApp(defaultRoutes(ready));
+const server = createApp(defaultRoutes(ready, auth), auth);
 server.once("error", () => {
   console.error("Server failed to start");
   process.exit(1);
 });
-server.listen(config.port, () => {
-  console.log(`Listening on port ${config.port}`);
-});
+server.listen(config.port, () => console.log(`Listening on port ${config.port}`));
 
 void installShutdown(server)
   .then(() => {
     console.log("Server closed");
     return database.close();
   })
-  .then(() => {
-    console.log("Database pool closed");
-  });
+  .then(() => console.log("Database pool closed"));
