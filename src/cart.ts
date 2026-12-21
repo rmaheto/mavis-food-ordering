@@ -1,7 +1,7 @@
 import type { IncomingMessage, ServerResponse } from "node:http";
 import { routeKey } from "./http.ts";
 import type { Routes } from "./http.ts";
-import { pageStyleTag } from "./page-styles.ts";
+import { customerHeader, pageStyleTag } from "./page-styles.ts";
 
 export interface CartDatabase { queryRows(text: string, values?: readonly unknown[]): Promise<unknown[]> }
 export const MAX_CART_QUANTITY = 99;
@@ -80,13 +80,8 @@ const CART_PAGE = `<!doctype html>
 </head>
 <body>
   <main>
-    <header class="page-header">
-      <h1>Your cart</h1>
-      <nav class="customer-nav" aria-label="Customer navigation">
-        <a href="/menu">Menu</a>
-        <a href="/cart" aria-current="page">Cart</a>
-      </nav>
-    </header>
+    <header class="page-header">${customerHeader("cart")}</header>
+    <h1>Your cart</h1>
     <p id="message" role="status" aria-live="polite"></p>
     <ul id="items" class="cart-list"></ul>
     <p id="total"></p>
@@ -98,6 +93,8 @@ const CART_PAGE = `<!doctype html>
       const list = document.getElementById('items');
       const message = document.getElementById('message');
       const total = document.getElementById('total');
+      const link = document.getElementById('cartLink');
+      const badge = document.getElementById('cartBadge');
       let newest = 0;
       const money = p => '£' + (p / 100).toFixed(2);
 
@@ -109,6 +106,16 @@ const CART_PAGE = `<!doctype html>
         } catch {
           return [];
         }
+      }
+
+      function updateBadge(lines) {
+        const count = lines.reduce((sum, line) => sum + line.quantity, 0);
+        const quantity = count + (count === 1 ? ' item' : ' items');
+        if (badge) {
+          badge.textContent = count > 99 ? '99+' : String(count);
+          badge.hidden = count === 0;
+        }
+        if (link) link.setAttribute('aria-label', 'View cart, ' + quantity);
       }
 
       function save(lines) {
@@ -134,6 +141,7 @@ const CART_PAGE = `<!doctype html>
       function draw() {
         const request = ++newest;
         const lines = read();
+        updateBadge(lines);
         save(lines);
         list.replaceChildren();
         total.textContent = '';
@@ -192,6 +200,7 @@ const CART_PAGE = `<!doctype html>
           const remaining = lines.filter(x => valid.has(x.id));
           if (remaining.length !== lines.length) {
             save(remaining);
+            updateBadge(remaining);
             message.textContent = 'Unavailable items were removed from your cart.';
           }
           if (!data.items.length) {

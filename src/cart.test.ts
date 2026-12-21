@@ -171,8 +171,8 @@ test("cart renders customer navigation and stackable narrow cart rows with unbro
   try {
     const html = await (await fetch(`${base}/cart`)).text();
     assert.match(html, /<nav class="customer-nav" aria-label="Customer navigation">/);
-    assert.match(html, /<a href="\/menu">Menu<\/a>/);
-    assert.match(html, /<a href="\/cart" aria-current="page">Cart<\/a>/);
+    assert.match(html, /href="\/menu"[^>]*>Menu/);
+    assert.match(html, /class="cart-link" id="cartLink" href="\/cart"/);
     assert.match(html, /#items\.cart-list>li\{[^}]*grid-template-columns:\s*minmax\(0,\s*1fr\)[^}]*align-items:\s*stretch/);
     assert.match(html, /#items\.cart-list>li>div:first-child strong,#items\.cart-list>li>div:first-child p\{[^}]*word-break:normal/);
     assert.match(html, /#items\.cart-list>li>div:last-child\{[^}]*display:flex/);
@@ -215,5 +215,29 @@ test("cart message toggles the distinct empty treatment as its lines are removed
     remove.onclick();
     assert.equal(JSON.parse(stored).length, 0);
     assert.equal(element("message").className, "empty");
+  } finally { await shutdown(server); }
+});
+
+test("cart header initializes a single icon link and badge from stored quantity", async () => {
+  const { server, base } = await start(new FakeCartDatabase());
+  try {
+    const html = await (await fetch(`${base}/cart`)).text();
+    assert.equal((html.match(/class="cart-link"/g) ?? []).length, 1);
+    assert.doesNotMatch(html, /Review cart|sticky-review/);
+    const source = clientPage(html);
+    const nodes = new Map<string, any>();
+    const node = (id: string) => {
+      if (!nodes.has(id)) nodes.set(id, { textContent: "", hidden: false, attributes: {}, setAttribute(name: string, value: string) { this.attributes[name] = value; }, replaceChildren() {}, append() {} });
+      return nodes.get(id);
+    };
+    runInNewContext(source, {
+      document: { getElementById: node, createElement: () => ({ setAttribute() {}, append() {} }) },
+      sessionStorage: { getItem: () => JSON.stringify([{ id: "1", quantity: 2 }, { id: "2", quantity: 3 }]), setItem() {} },
+      fetch: () => new Promise(() => {}),
+      Number, JSON, Set, String, Error,
+    });
+    assert.equal(node("cartBadge").textContent, "5");
+    assert.equal(node("cartBadge").hidden, false);
+    assert.equal(node("cartLink").attributes["aria-label"], "View cart, 5 items");
   } finally { await shutdown(server); }
 });
