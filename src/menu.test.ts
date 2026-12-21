@@ -12,6 +12,7 @@ import { createMenuRoutes, poundsToPence } from "./menu.ts";
 import type { MenuDatabase } from "./menu.ts";
 import { createApp, shutdown } from "./http.ts";
 import type { Routes } from "./http.ts";
+import { cartBadge } from "./page-styles.ts";
 
 interface Category { id: number; name: string; sort_order: number }
 interface Item { id: number; category_id: number | null; name: string; description: string | null; ingredients: string | null; price_pence: number; is_available: boolean; thumbnail_ref?: string | null }
@@ -437,5 +438,48 @@ test("administrator page styles category and item names to wrap anywhere", async
     const html = await response.text();
     assert.equal(response.status, 200);
     assert.match(html, /#items>li,#categories>li\{[^}]*overflow-wrap:anywhere/);
+  } finally { await shutdown(server); }
+});
+
+test("menu customer header and cart badge stay current with stored quantities", async () => {
+  const db = new FakeMenuDatabase();
+  db.items.push({ id: 1, category_id: null, name: "Soup", description: null, ingredients: null, price_pence: 100, is_available: true });
+  const { server, base } = await start(db);
+  try {
+    const html = await (await fetch(`${base}/menu`)).text();
+    assert.match(html, /<header class="customer-header"><span class="brand">Mavis<\/span>/);
+    assert.equal((html.match(/class="cart-icon-link"/g) ?? []).length, 1);
+    assert.match(html, /aria-label="View cart, 0 items"/);
+    assert.match(html, /<svg[^>]*aria-hidden="true"/);
+    assert.doesNotMatch(html, /Review cart|sticky-review/i);
+    assert.equal(cartBadge([{ quantity: 2 }, { quantity: 3 }]).accessibleName, "View cart, 5 items");
+    assert.equal(cartBadge([]).hidden, true);
+    assert.equal(cartBadge([{ quantity: 1 }]).accessibleName, "View cart, 1 item");
+    assert.equal(cartBadge([{ quantity: 99 }, { quantity: 1 }]).text, "99+");
+
+    const source = html.split("<script>")[1]?.split("</script>")[0];
+    assert.ok(source);
+    const link = { label: "", setAttribute(name: string, value: string) { if (name === "aria-label") this.label = value; } };
+    const badge = { textContent: "", hidden: true }, message = { textContent: "" };
+    let submit: ((event: any) => void) | undefined;
+    class Form { elements = { quantity: { value: "4" } }; dataset = { id: "1" }; matches(selector: string) { return selector === ".add"; } }
+    const form = new Form(); let stored = JSON.stringify([{ id: "1", quantity: 2 }, { id: "2", quantity: 3 }]);
+    runInNewContext(source, {
+      document: { querySelector: (selector: string) => selector === ".cart-icon-link" ? link : badge, getElementById: () => message, addEventListener: (_type: string, listener: (event: any) => void) => { submit = listener; } },
+      HTMLFormElement: Form, sessionStorage: { getItem: () => stored, setItem: (_key: string, value: string) => { stored = value; } }, Number, JSON, Array,
+    });
+    assert.equal(link.label, "View cart, 5 items");
+    assert.equal(badge.textContent, "5");
+    submit?.({ target: form, preventDefault() {} });
+    assert.equal(link.label, "View cart, 9 items");
+    assert.equal(badge.textContent, "9");
+    assert.equal(JSON.parse(stored)[0].quantity, 6);
+
+    const empty = await start(new FakeMenuDatabase());
+    try {
+      const emptyHtml = await (await fetch(`${empty.base}/menu`)).text();
+      assert.match(emptyHtml, /<header class="customer-header"><span class="brand">Mavis<\/span><\/header>/);
+      assert.doesNotMatch(emptyHtml, /<a\b|<button\b|<form\b/i);
+    } finally { await shutdown(empty.server); }
   } finally { await shutdown(server); }
 });
