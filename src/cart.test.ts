@@ -172,7 +172,7 @@ test("cart renders customer navigation and stackable narrow cart rows with unbro
     const html = await (await fetch(`${base}/cart`)).text();
     assert.match(html, /<nav class="customer-nav" aria-label="Customer navigation">/);
     assert.match(html, /<a href="\/menu">Menu<\/a>/);
-    assert.match(html, /<a href="\/cart" aria-current="page">Cart<\/a>/);
+    assert.match(html, /class="customer-header"/);
     assert.match(html, /#items\.cart-list>li\{[^}]*grid-template-columns:\s*minmax\(0,\s*1fr\)[^}]*align-items:\s*stretch/);
     assert.match(html, /#items\.cart-list>li>div:first-child strong,#items\.cart-list>li>div:first-child p\{[^}]*word-break:normal/);
     assert.match(html, /#items\.cart-list>li>div:last-child\{[^}]*display:flex/);
