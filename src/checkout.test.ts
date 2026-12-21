@@ -1,0 +1,156 @@
+import test from "node:test";
+import assert from "node:assert/strict";
+import type { AddressInfo } from "node:net";
+import { createApp, shutdown } from "./http.ts";
+import type { CheckoutConnection, CheckoutDatabase } from "./checkout.ts";
+import { checkoutValidation, createCheckoutRoutes } from "./checkout.ts";
+
+type SqlCall = { sql: string; values: readonly unknown[] };
+class FakeCheckoutDatabase implements CheckoutDatabase {
+  calls: SqlCall[] = [];
+  enabled = true;
+  items: { id: number; name: string; price_pence: number; is_available: boolean }[] = [
+    { id: 1, name: "Soup", price_pence: 325, is_available: true },
+  ];
+  transactions = 0;
+  failOn?: string;
+  async transaction<T>(callback: (connection: CheckoutConnection) => Promise<T> | T): Promise<T> {
+    this.transactions++;
+    return callback({ query: async (sql, values = []) => {
+      this.calls.push({ sql, values });
+      if (this.failOn && sql.includes(this.failOn)) throw new Error("database failure");
+      if (sql.startsWith("SELECT ordering_enabled")) return [{ ordering_enabled: this.enabled }];
+      if (sql.startsWith("SELECT id, name, price_pence")) {
+        const ids = values[0] as string[];
+        return this.items.filter((item) => ids.includes(String(item.id)));
+      }
+      if (sql.startsWith("INSERT INTO orders")) return [{ id: "42" }];
+      if (sql.startsWith("INSERT INTO order_lines")) return [];
+      throw new Error("Unexpected SQL");
+    } });
+  }
+}
+async function start(database: CheckoutDatabase) {
+  const server = createApp(createCheckoutRoutes(database));
+  await new Promise<void>((resolve) => server.listen(0, "127.0.0.1", resolve));
+  return { server, base: `http://127.0.0.1:${(server.address() as AddressInfo).port}` };
+}
+function values(overrides: Record<string, string> = {}) {
+  return { name: "A Customer", telephone: "+44 1234", email: "", fulfilment: "collection", addressLine: "", townCity: "", postcode: "", instructions: "", cart: JSON.stringify([{ id: "1", quantity: 2 }]), ...overrides };
+}
+async function submit(base: string, fields: Record<string, string>) {
+  return fetch(`${base}/checkout`, { method: "POST", headers: { "content-type": "application/x-www-form-urlencoded" }, body: new URLSearchParams(fields) });
+}
+
+test("checkout renders an accessible public form without requesting payment details", async () => {
+  const { server, base } = await start(new FakeCheckoutDatabase());
+  try {
+    const response = await fetch(`${base}/checkout`), body = await response.text();
+    assert.equal(response.status, 200);
+    assert.match(body, /name="name"/);
+    assert.match(body, /name="telephone"/);
+    assert.match(body, /name="email"/);
+    assert.match(body, /name="fulfilment"/);
+    assert.match(body, /name="instructions"/);
+    assert.match(body, /sessionStorage/);
+    assert.match(body, /pending acceptance/i);
+    assert.doesNotMatch(body, /card number|bank details|credit card|payment details/i);
+  } finally { await shutdown(server); }
+});
+
+test("field validator enforces customer details, email, fulfilment, delivery address and cart quantities", () => {
+  const valid = values();
+  assert.deepEqual(checkoutValidation(valid).errors, {});
+  assert.deepEqual(checkoutValidation(values({ fulfilment: "delivery", addressLine: "1 High St", townCity: "Bath", postcode: "BA1" })).errors, {});
+  for (const field of ["name", "telephone", "fulfilment", "cart"] as const) {
+    const bad = { ...valid, [field]: field === "cart" ? "[]" : "" };
+    assert.ok(checkoutValidation(bad).errors[field]);
+  }
+  assert.ok(checkoutValidation(values({ email: "not-an-email" })).errors.email);
+  assert.ok(checkoutValidation(values({ fulfilment: "delivery" })).errors.addressLine);
+  assert.ok(checkoutValidation(values({ fulfilment: "delivery", addressLine: "Somewhere" })).errors.townCity);
+  assert.ok(checkoutValidation(values({ fulfilment: "delivery", addressLine: "Somewhere", townCity: "Bath" })).errors.postcode);
+  assert.deepEqual(checkoutValidation(values({ fulfilment: "collection" })).errors, {});
+  for (const cart of ["not-json", "[]", JSON.stringify([{ id: "1", quantity: 0 }]), JSON.stringify([{ id: "1", quantity: 1.5 }]), JSON.stringify([{ id: "1", quantity: 100 }]), JSON.stringify([{ id: "1", quantity: 1 }, { id: "1", quantity: 2 }]), JSON.stringify([{ id: "9223372036854775808", quantity: 1 }])]) {
+    assert.ok(checkoutValidation(values({ cart })).errors.cart);
+  }
+});
+
+test("valid submission creates Pending Acceptance and server-priced item snapshots atomically", async () => {
+  const db = new FakeCheckoutDatabase(), { server, base } = await start(db);
+  try {
+    const response = await submit(base, values({ cart: JSON.stringify([{ id: "1", quantity: 2, pricePence: 1 }]), email: "customer@example.test", instructions: "No onions" }));
+    const html = await response.text();
+    assert.equal(response.status, 201);
+    assert.match(html, /received and is pending acceptance/i);
+    assert.match(html, /has not been paid/i);
+    assert.equal(db.transactions, 1);
+    assert.match(db.calls[0]?.sql ?? "", /settings WHERE id = true FOR UPDATE/);
+    assert.match(db.calls[1]?.sql ?? "", /FOR UPDATE/);
+    assert.match(db.calls[2]?.sql ?? "", /Pending Acceptance/);
+    assert.equal(db.calls[2]?.values[9], 650);
+    assert.deepEqual(db.calls[3]?.values, ["42", "1", "Soup", 325, 2]);
+    assert.match(db.calls[2]?.values[0] as string, /^MV-[A-F0-9]{24}$/);
+    assert.equal(db.calls[2]?.values[3], "customer@example.test");
+    assert.equal(db.calls[2]?.values[8], "No onions");
+  } finally { await shutdown(server); }
+});
+
+test("collection snapshots contain no delivery address while delivery persists address fields", async () => {
+  const db = new FakeCheckoutDatabase(), { server, base } = await start(db);
+  try {
+    await submit(base, values());
+    assert.deepEqual(db.calls[2]?.values.slice(5, 8), [null, null, null]);
+    const second = new FakeCheckoutDatabase(), secondServer = await start(second);
+    try {
+      const response = await submit(secondServer.base, values({ fulfilment: "delivery", addressLine: "1 Main St", townCity: "York", postcode: "YO1" }));
+      assert.equal(response.status, 201);
+      assert.deepEqual(second.calls[2]?.values.slice(5, 8), ["1 Main St", "York", "YO1"]);
+    } finally { await shutdown(secondServer.server); }
+  } finally { await shutdown(server); }
+});
+
+test("invalid form keeps entered values, escapes them, and returns errors beside fields", async () => {
+  const db = new FakeCheckoutDatabase(), { server, base } = await start(db);
+  try {
+    const response = await submit(base, values({ name: "<script>alert(1)</script>", telephone: "", email: "bad", fulfilment: "delivery", addressLine: "", townCity: "", postcode: "" }));
+    const html = await response.text();
+    assert.equal(response.status, 400);
+    assert.match(html, /Enter your telephone number/);
+    assert.match(html, /Enter a valid email address/);
+    assert.match(html, /Enter your address line/);
+    assert.match(html, /value="&lt;script&gt;alert\(1\)&lt;\/script&gt;"/);
+    assert.doesNotMatch(html, /<script>alert\(1\)<\/script>/);
+    assert.match(html, /aria-describedby="error-telephone"/);
+    assert.equal(db.transactions, 0);
+  } finally { await shutdown(server); }
+});
+
+test("ordering disabled, missing items and unavailable items do not insert orders", async () => {
+  for (const configure of [
+    (db: FakeCheckoutDatabase) => { db.enabled = false; },
+    (db: FakeCheckoutDatabase) => { db.items = []; },
+    (db: FakeCheckoutDatabase) => { db.items[0]!.is_available = false; },
+  ]) {
+    const db = new FakeCheckoutDatabase(); configure(db);
+    const { server, base } = await start(db);
+    try {
+      const response = await submit(base, values());
+      assert.equal(response.status, 503);
+      assert.equal(db.calls.some((call) => call.sql.startsWith("INSERT INTO orders")), false);
+      assert.equal(db.calls.some((call) => call.sql.startsWith("INSERT INTO order_lines")), false);
+    } finally { await shutdown(server); }
+  }
+});
+
+test("order-line failure is surfaced as an unsuccessful submission, never confirmation", async () => {
+  const db = new FakeCheckoutDatabase(); db.failOn = "INSERT INTO order_lines";
+  const { server, base } = await start(db);
+  try {
+    const response = await submit(base, values());
+    const html = await response.text();
+    assert.equal(response.status, 503);
+    assert.doesNotMatch(html, /received and is pending acceptance/i);
+    assert.match(html, /could not submit this order/i);
+  } finally { await shutdown(server); }
+});

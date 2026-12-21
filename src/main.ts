@@ -6,6 +6,7 @@ import { createImageUploadRoutes } from "./image-upload.ts";
 import { createMenuRoutes } from "./menu.ts";
 import { createCartRoutes } from "./cart.ts";
 import { createOrderAccessRoutes } from "./order-access.ts";
+import { createCheckoutRoutes } from "./checkout.ts";
 import { createApp, defaultRoutes, installShutdown } from "./http.ts";
 import { schemaReady } from "./schema-readiness.ts";
 
@@ -37,6 +38,7 @@ const routes = defaultRoutes(ready);
 for (const [key, handler] of auth.routes) routes.set(key, handler);
 for (const [key, handler] of createMenuRoutes(database, config.imageBaseUrl)) routes.set(key, handler);
 for (const [key, handler] of createCartRoutes(database, config.imageBaseUrl)) routes.set(key, handler);
+for (const [key, handler] of createCheckoutRoutes(database)) routes.set(key, handler);
 for (const [key, handler] of createImageUploadRoutes(database, config.imageBucket, config.region)) routes.set(key, handler);
 for (const [key, handler] of createOrderAccessRoutes(database)) routes.set(key, handler);
 const server = createApp(routes, auth.authorize);
