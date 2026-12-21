@@ -6,7 +6,7 @@ export interface CartBadge {
 }
 
 export function cartBadge(lines: readonly unknown[]): CartBadge {
-  const total = lines.reduce((sum, value) => {
+  const total = lines.reduce<number>((sum, value) => {
     if (!value || typeof value !== "object") return sum;
     const quantity = (value as { quantity?: unknown }).quantity;
     return Number.isSafeInteger(quantity) && Number(quantity) > 0 && Number(quantity) <= 99 ? sum + Number(quantity) : sum;
