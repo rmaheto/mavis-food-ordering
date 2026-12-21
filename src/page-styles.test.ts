@@ -135,3 +135,34 @@ for (const withImage of [false, true]) {
     }
   });
 }
+
+test("shared design tokens and rendered administrator and customer pages use accessible shared patterns", async () => {
+  for (const token of ["--color-page", "--font-size-body", "--space-4", "--border-width", "--radius-card", "--shadow-panel", "--breakpoint-compact"]) {
+    assert.match(PAGE_STYLES, new RegExp(`${token}:`));
+  }
+  assert.match(PAGE_STYLES, /aspect-ratio:\s*4\s*\/\s*3/);
+  assert.match(PAGE_STYLES, /grid-template-columns:\s*minmax\(0, 1fr\)/);
+  assert.match(PAGE_STYLES, /--color-disabled-bg:[^;]+;[\s\S]*--color-disabled-ink:[^;]+;/);
+  assert.match(PAGE_STYLES, /button:disabled[^}]*background:\s*var\(--color-disabled-bg\)[^}]*color:\s*var\(--color-disabled-ink\)/);
+  assert.doesNotMatch(PAGE_STYLES, /button:disabled\s*\{[^}]*opacity/);
+  const menu = await start(createMenuRoutes(database));
+  const cart = await start(createCartRoutes(database));
+  try {
+    const pages = await Promise.all([
+      fetch(`${menu.base}/menu`).then(response => response.text()),
+      fetch(`${menu.base}/admin`).then(response => response.text()),
+      fetch(`${cart.base}/cart`).then(response => response.text()),
+    ]);
+    for (const page of pages) assert.match(page, /--color-page:\s*#fffaf3/);
+    assert.match(pages[0] ?? "", /aria-label="Customer navigation"/);
+    assert.match(pages[0] ?? "", /href="\/menu"[^>]*>Menu/);
+    assert.match(pages[0] ?? "", /href="\/cart"[^>]*>Cart/);
+    assert.match(pages[2] ?? "", /aria-label="Customer navigation"/);
+    assert.match(pages[2] ?? "", /href="\/menu"[^>]*>Menu/);
+    assert.match(pages[2] ?? "", /href="\/cart"[^>]*>Cart/);
+    assert.match(pages[1] ?? "", /id="loginForm"/);
+  } finally {
+    await shutdown(menu.server);
+    await shutdown(cart.server);
+  }
+});

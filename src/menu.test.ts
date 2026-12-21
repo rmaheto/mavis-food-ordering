@@ -429,3 +429,13 @@ test("the real public menu offers cart controls and refuses a 101st distinct ite
     assert.match(message.textContent, /no more than 100/);
   } finally { await shutdown(server); }
 });
+
+test("administrator page styles category and item names to wrap anywhere", async () => {
+  const { server, base } = await start(new FakeMenuDatabase());
+  try {
+    const response = await fetch(`${base}/admin`);
+    const html = await response.text();
+    assert.equal(response.status, 200);
+    assert.match(html, /#items>li,#categories>li\{[^}]*overflow-wrap:anywhere/);
+  } finally { await shutdown(server); }
+});

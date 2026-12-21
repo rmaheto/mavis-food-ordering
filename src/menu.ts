@@ -394,7 +394,7 @@ async function publicMenu(database: MenuDatabase, base: string | undefined, res:
   const groups = categories.map(category => ({ name: category.name, items: items.filter(item => String(item.category_id) === String(category.id)) }));
   const uncategorised = items.filter(item => item.category_id === null || !groups.some(group => group.items.includes(item)));
   if (uncategorised.length) groups.push({ name: 'Uncategorised', items: uncategorised });
-  const html = groups.map(group => `<section><h2>${esc(group.name)}</h2><ul class="menu-grid">${group.items.map(item => {
+  const html = groups.map(group => `<section><h2>${esc(group.name)}</h2>${group.items.length ? `<ul class="menu-grid">${group.items.map(item => {
     const source = thumb(base, item.thumbnail_ref);
     const price = Number(item.price_pence);
     const id = validId(item.id);
@@ -404,7 +404,7 @@ async function publicMenu(database: MenuDatabase, base: string | undefined, res:
       ? `<img width="320" height="240" src="${esc(source)}" alt="" loading="lazy">`
       : `<div class="fallback" role="img" aria-label="Thumbnail unavailable">${esc(String(item.name ?? '').slice(0, 1) || '?')}</div>`;
     return `<li class="${available ? '' : 'unavailable'}">${photo}<h3>${name}</h3><p>${Number.isSafeInteger(price) && price >= 0 ? '£' + (price / 100).toFixed(2) : 'Price unavailable'} · ${available ? 'Available' : 'Unavailable'}</p>${available && id ? `<form class="add" data-id="${id}"><label>Quantity <input name="quantity" type="number" min="1" max="99" value="1" required aria-label="Quantity for ${name}"></label><button type="submit">Add to cart</button></form>` : ''}</li>`;
-  }).join('')}</ul></section>`).join('');
+  }).join('')}</ul>` : '<p class="empty">There are no items in this category yet.</p>'}</section>`).join('');
   const canAdd = items.some(item => item.is_available === true && validId(item.id));
   const page = `<!doctype html>
 <html lang="en">
@@ -413,13 +413,16 @@ async function publicMenu(database: MenuDatabase, base: string | undefined, res:
   <meta name="viewport" content="width=device-width,initial-scale=1">
   <title>Menu</title>
   ${pageStyleTag()}
-  <style>h2{overflow-wrap:anywhere;word-break:break-word}.unavailable{opacity:.68}</style>
 </head>
 <body>
   <main>
     <header class="menu-header">
       <h1>Menu</h1>
-      ${canAdd ? '<a class="cart-link" href="/cart"><span>Review cart</span><span aria-hidden="true">·</span><span id="cartCount" aria-live="polite" aria-atomic="true">0 items</span></a>' : ''}
+      ${canAdd ? `<nav class="customer-nav" aria-label="Customer navigation">
+        <a href="/menu" aria-current="page">Menu</a>
+        <a href="/cart">Cart</a>
+        <a class="cart-link" href="/cart"><span>Review cart</span><span aria-hidden="true">·</span><span id="cartCount" aria-live="polite" aria-atomic="true">0 items</span></a>
+      </nav>` : ''}
     </header>
     <p class="status" id="message" role="status" aria-live="polite" aria-atomic="true"></p>
     ${html || '<p class="empty">There are no menu items available right now.</p>'}
