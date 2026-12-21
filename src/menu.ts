@@ -418,11 +418,11 @@ async function publicMenu(database: MenuDatabase, base: string | undefined, res:
   <main>
     <header class="menu-header">
       <h1>Menu</h1>
-      <nav class="customer-nav" aria-label="Customer navigation">
+      ${canAdd ? `<nav class="customer-nav" aria-label="Customer navigation">
         <a href="/menu" aria-current="page">Menu</a>
         <a href="/cart">Cart</a>
-        ${canAdd ? '<a class="cart-link" href="/cart"><span>Review cart</span><span aria-hidden="true">·</span><span id="cartCount" aria-live="polite" aria-atomic="true">0 items</span></a>' : ''}
-      </nav>
+        <a class="cart-link" href="/cart"><span>Review cart</span><span aria-hidden="true">·</span><span id="cartCount" aria-live="polite" aria-atomic="true">0 items</span></a>
+      </nav>` : ''}
     </header>
     <p class="status" id="message" role="status" aria-live="polite" aria-atomic="true"></p>
     ${html || '<p class="empty">There are no menu items available right now.</p>'}

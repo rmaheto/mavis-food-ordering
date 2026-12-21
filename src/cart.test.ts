@@ -173,8 +173,47 @@ test("cart renders customer navigation and stackable narrow cart rows with unbro
     assert.match(html, /<nav class="customer-nav" aria-label="Customer navigation">/);
     assert.match(html, /<a href="\/menu">Menu<\/a>/);
     assert.match(html, /<a href="\/cart" aria-current="page">Cart<\/a>/);
-    assert.match(html, /#items\.cart-list > li \{ grid-template-columns: minmax\(0, 1fr\); align-items: stretch; \}/);
-    assert.match(html, /#items\.cart-list > li > div:first-child strong, #items\.cart-list > li > div:first-child p[\s\S]*word-break: normal/);
-    assert.match(html, /#items\.cart-list > li > div:last-child \{ display: flex/);
+    assert.match(html, /#items\.cart-list>li\{[^}]*grid-template-columns:\s*minmax\(0,\s*1fr\)[^}]*align-items:\s*stretch/);
+    assert.match(html, /#items\.cart-list>li>div:first-child strong,#items\.cart-list>li>div:first-child p\{[^}]*word-break:normal/);
+    assert.match(html, /#items\.cart-list>li>div:last-child\{[^}]*display:flex/);
+  } finally { await shutdown(server); }
+});
+
+test("cart message toggles the distinct empty treatment as its lines are removed", async () => {
+  const { server, base } = await start(new FakeCartDatabase());
+  try {
+    const source = clientPage(await (await fetch(`${base}/cart`)).text());
+    const emptyElements = new Map<string, any>();
+    const emptyElement = (id: string) => {
+      if (!emptyElements.has(id)) emptyElements.set(id, { className: "", textContent: "", children: [], replaceChildren(...children: unknown[]) { this.children = children; }, append(...children: unknown[]) { this.children.push(...children); }, setAttribute() {} });
+      return emptyElements.get(id);
+    };
+    runInNewContext(source, {
+      document: { getElementById: emptyElement, createElement: () => emptyElement("created") },
+      sessionStorage: { getItem: () => "[]", setItem() {} },
+      fetch: () => { throw new Error("empty cart must not fetch"); },
+      Number, JSON, Set, String, Error,
+    });
+    assert.equal(emptyElement("message").className, "empty");
+
+    let stored = JSON.stringify([{ id: "1", quantity: 1 }]);
+    const elements = new Map<string, any>();
+    const element = (id: string) => {
+      if (!elements.has(id)) elements.set(id, { className: "", textContent: "", children: [], replaceChildren(...children: unknown[]) { this.children = children; }, append(...children: unknown[]) { this.children.push(...children); }, setAttribute() {} });
+      return elements.get(id);
+    };
+    runInNewContext(source, {
+      document: { getElementById: element, createElement: () => element(`created-${elements.size}`) },
+      sessionStorage: { getItem: () => stored, setItem: (_key: string, value: string) => { stored = value; } },
+      fetch: async () => ({ ok: true, json: async () => ({ items: [{ id: "1", name: "Soup", pricePence: 250, quantity: 1, lineTotalPence: 250 }], totalPence: 250 }) }),
+      Number, JSON, Set, String, Error,
+    });
+    assert.equal(element("message").className, "");
+    await new Promise((resolve) => setImmediate(resolve));
+    const remove = [...elements.values()].find((node) => node.textContent === "Remove");
+    assert.ok(remove);
+    remove.onclick();
+    assert.equal(JSON.parse(stored).length, 0);
+    assert.equal(element("message").className, "empty");
   } finally { await shutdown(server); }
 });

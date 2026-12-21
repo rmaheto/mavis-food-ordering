@@ -137,6 +137,7 @@ const CART_PAGE = `<!doctype html>
         save(lines);
         list.replaceChildren();
         total.textContent = '';
+        message.className = lines.length ? '' : 'empty';
         if (!lines.length) {
           message.textContent = 'Your cart is empty.';
           return;
@@ -193,8 +194,10 @@ const CART_PAGE = `<!doctype html>
             save(remaining);
             message.textContent = 'Unavailable items were removed from your cart.';
           }
-          if (!data.items.length) message.textContent = 'Your cart is empty. Menu availability may have changed.';
-          else total.textContent = 'Indicative total: ' + money(data.totalPence);
+          if (!data.items.length) {
+            message.className = 'empty';
+            message.textContent = 'Your cart is empty. Menu availability may have changed.';
+          } else total.textContent = 'Indicative total: ' + money(data.totalPence);
         }).catch(() => {
           if (request === newest) message.textContent = 'Cart details could not be loaded. Please try again.';
         });
