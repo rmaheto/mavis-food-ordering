@@ -25,13 +25,37 @@ section{min-width:0;margin-block:var(--space-5);padding:var(--space-4);border:va
 .error,[role="alert"]{padding:var(--space-3);border:var(--border-width) solid var(--color-error-border);border-radius:var(--radius-small);background:var(--color-error-bg);color:var(--color-ink)}.success{padding:var(--space-3);border-radius:var(--radius-small);background:var(--color-success-bg)}.muted,.status{color:var(--color-muted)}ul,ol{padding-inline-start:var(--space-5)}
 .menu-grid{display:grid;grid-template-columns:repeat(auto-fit,minmax(min(100%, 16rem), 1fr));gap:var(--space-4);padding:0;list-style:none}.menu-grid>li{min-width:0;margin:0;padding:0 0 var(--space-4);overflow:hidden;border:var(--border-width) solid var(--color-border);border-radius:var(--radius-card);background:var(--color-surface);box-shadow:var(--shadow-panel)}
 .menu-grid>li>img,.menu-grid>li>.fallback{display:grid;width:100%;aspect-ratio:4 / 3;margin:0 0 var(--space-3);object-fit:cover;place-items:center;background:var(--color-surface-soft);color:var(--color-muted)}.menu-grid>li>h3,.menu-grid>li>p,.menu-grid>li>form{margin-inline:var(--space-4)}.menu-grid>li>h3{margin-block:var(--space-2)}.menu-grid>li>p{color:var(--color-muted)}.menu-grid>li.unavailable{border-color:var(--color-border);background:var(--color-surface-soft)}.menu-grid>li.unavailable>p{color:var(--color-ink);font-weight:600}.fallback{font-size:2rem;font-weight:700}
-.add{display:flex;align-items:end;flex-wrap:wrap;gap:var(--space-2)}.add label{display:grid;gap:var(--space-1);margin:0}.menu-header,.page-header{display:flex;align-items:center;justify-content:space-between;flex-wrap:wrap;gap:var(--space-4);padding-block:var(--space-2)}.menu-header h1,.page-header h1{margin:0}.customer-nav{display:flex;flex-wrap:wrap;align-items:center;gap:var(--space-2)}
-.customer-nav a,.cart-link{display:inline-flex;min-height:44px;align-items:center;justify-content:center;gap:var(--space-2);padding:var(--space-2) var(--space-3);border:var(--border-width) solid var(--color-accent);border-radius:var(--radius-control);background:var(--color-accent);color:#fff;font-weight:650;text-decoration:none}.customer-nav a:hover,.cart-link:hover{background:var(--color-accent-hover);color:#fff}.sticky-review{display:none}
+.add{display:flex;align-items:end;flex-wrap:wrap;gap:var(--space-2)}.add label{display:grid;gap:var(--space-1);margin:0}.menu-header,.page-header{display:flex;align-items:center;justify-content:space-between;flex-wrap:nowrap;gap:var(--space-2);padding-block:var(--space-2)}.menu-header h1,.page-header h1{margin:0}.brand{font-size:var(--font-size-large);font-weight:750}.customer-nav{display:flex;flex-wrap:nowrap;align-items:center;gap:var(--space-2)}
+.customer-nav>a:not(.cart-link){display:inline-flex;min-height:44px;align-items:center;justify-content:center;padding:var(--space-2) var(--space-3);border-radius:var(--radius-control);color:var(--color-accent);font-weight:650}.cart-link{position:relative;display:inline-flex;width:44px;height:44px;min-width:44px;align-items:center;justify-content:center;border:var(--border-width) solid var(--color-accent);border-radius:var(--radius-control);background:var(--color-accent);color:#fff}.cart-link:hover{background:var(--color-accent-hover);color:#fff}.cart-link svg{width:24px;height:24px;fill:none;stroke:currentColor;stroke-linecap:round;stroke-linejoin:round;stroke-width:2}.cart-badge{position:absolute;top:-.4rem;right:-.4rem;display:grid;min-width:1.25rem;height:1.25rem;padding-inline:.2rem;place-items:center;border:2px solid var(--color-page);border-radius:999px;background:var(--color-ink);color:#fff;font-size:.7rem;font-weight:750;line-height:1}.cart-badge[hidden]{display:none}.sticky-review{display:none}
 #items>li,#categories>li{min-width:0;margin-block:var(--space-3);padding:var(--space-3);border:var(--border-width) solid var(--color-border);border-radius:var(--radius-control);background:var(--color-surface);overflow-wrap:anywhere}#items button,#categories button{margin:var(--space-1)}
 #items.cart-list>li{display:grid;grid-template-columns:minmax(0, 1fr) auto;align-items:center;gap:var(--space-3)}#items.cart-list>li>div{min-width:0}#items.cart-list>li>div:first-child strong,#items.cart-list>li>div:first-child p{overflow-wrap:break-word;word-break:normal}#items.cart-list>li>div:first-child strong{display:block}#items.cart-list>li>div:last-child{display:flex;align-items:center;flex-wrap:wrap;gap:var(--space-2)}#items.cart-list label{margin:0}#items.cart-list input{width:6rem}#items{padding:0;list-style:none}#total{font-size:var(--font-size-large);font-weight:700}
-@media (max-width: 40rem){body{width:min(100% - 1.25rem,var(--content-width));padding-bottom:5.5rem}#items.cart-list>li{grid-template-columns: minmax(0, 1fr); align-items: stretch;}#items.cart-list>li>div:last-child{justify-content:flex-start}.sticky-review{position:fixed;z-index:2;right:0;bottom:0;left:0;display:flex;align-items:center;justify-content:space-between;gap:var(--space-3);padding:var(--space-2) max(var(--space-3),env(safe-area-inset-right)) calc(var(--space-2) + env(safe-area-inset-bottom)) max(var(--space-3),env(safe-area-inset-left));border-top:var(--border-width) solid var(--color-border);background:var(--color-surface);box-shadow:var(--shadow-sticky)}.sticky-review a{display:inline-flex;min-height:44px;align-items:center;padding:var(--space-2) var(--space-3);border-radius:var(--radius-control);background:var(--color-accent);color:#fff;text-decoration:none}}
+@media (max-width: 40rem){body{width:min(100% - 1.25rem,var(--content-width));padding-bottom:var(--space-6)}#items.cart-list>li{grid-template-columns: minmax(0, 1fr); align-items: stretch;}#items.cart-list>li>div:last-child{justify-content:flex-start}}
 @media (prefers-reduced-motion: reduce){*,*::before,*::after{scroll-behavior:auto!important;animation-duration:.01ms!important;animation-iteration-count:1!important;transition-duration:.01ms!important}}
 `;
+
+export interface CartBadge {
+  total: number;
+  count: string;
+  accessibleName: string;
+  hidden: boolean;
+}
+
+export function cartBadge(lines: readonly { quantity: number }[]): CartBadge {
+  const total = lines.reduce((sum, line) => sum + line.quantity, 0);
+  const quantity = total === 1 ? "1 item" : `${total} items`;
+  return { total, count: total > 99 ? "99+" : String(total), accessibleName: `View cart, ${quantity}`, hidden: total === 0 };
+}
+
+export function customerHeader(active: "menu" | "cart"): string {
+  return `<span class="brand">Mavis</span>
+      <nav class="customer-nav" aria-label="Customer navigation">
+        <a href="/menu"${active === "menu" ? ' aria-current="page"' : ""}>Menu</a>
+        <a class="cart-link" id="cartLink" href="/cart" aria-label="View cart, 0 items"${active === "cart" ? ' aria-current="page"' : ""}>
+          <svg aria-hidden="true" viewBox="0 0 24 24"><path d="M3 4h2l2.2 11.1a2 2 0 0 0 2 1.6h8.9a2 2 0 0 0 2-1.6L22 8H6"/><circle cx="10" cy="20" r="1"/><circle cx="18" cy="20" r="1"/></svg>
+          <span class="cart-badge" id="cartBadge" aria-hidden="true" hidden>0</span>
+        </a>
+      </nav>`;
+}
 
 export function pageStyleTag(): string {
   return `<style>${PAGE_STYLES}</style>`;

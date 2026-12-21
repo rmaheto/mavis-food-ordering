@@ -8,7 +8,7 @@ import { createCartRoutes } from "./cart.ts";
 import type { CartDatabase } from "./cart.ts";
 import { createMenuRoutes } from "./menu.ts";
 import type { MenuDatabase } from "./menu.ts";
-import { PAGE_STYLES } from "./page-styles.ts";
+import { cartBadge, customerHeader, PAGE_STYLES } from "./page-styles.ts";
 
 const database: MenuDatabase & CartDatabase = {
   queryRows: async text => text.startsWith("SELECT m.id, m.category_id") ? [{
@@ -57,7 +57,7 @@ test("all scripts rendered on the menu, cart and administrator pages parse as Ja
     assert.deepEqual(pages.map(page => scripts(page).length), [1, 1, 1]);
     for (const page of pages) for (const source of scripts(page)) new Script(source);
     assert.match(pages[0] ?? "", /aria-atomic="true"/);
-    assert.match(pages[0] ?? "", /<span aria-hidden="true">·<\/span>/);
+    assert.match(pages[0] ?? "", /class="cart-badge"/);
     assert.match(pages[0] ?? "", /class="menu-grid"/);
   } finally {
     await shutdown(menu.server);
@@ -156,13 +156,55 @@ test("shared design tokens and rendered administrator and customer pages use acc
     for (const page of pages) assert.match(page, /--color-page:\s*#fffaf3/);
     assert.match(pages[0] ?? "", /aria-label="Customer navigation"/);
     assert.match(pages[0] ?? "", /href="\/menu"[^>]*>Menu/);
-    assert.match(pages[0] ?? "", /href="\/cart"[^>]*>Cart/);
+    assert.match(pages[0] ?? "", /class="cart-link" id="cartLink" href="\/cart"/);
     assert.match(pages[2] ?? "", /aria-label="Customer navigation"/);
     assert.match(pages[2] ?? "", /href="\/menu"[^>]*>Menu/);
-    assert.match(pages[2] ?? "", /href="\/cart"[^>]*>Cart/);
+    assert.match(pages[2] ?? "", /class="cart-link" id="cartLink" href="\/cart"/);
     assert.match(pages[1] ?? "", /id="loginForm"/);
   } finally {
     await shutdown(menu.server);
+    await shutdown(cart.server);
+  }
+});
+
+test("cart badge calculation totals lines and formats empty, singular, plural and 99 plus states", () => {
+  assert.deepEqual(cartBadge([{ quantity: 2 }, { quantity: 3 }]), {
+    total: 5, count: "5", accessibleName: "View cart, 5 items", hidden: false,
+  });
+  assert.deepEqual(cartBadge([]), {
+    total: 0, count: "0", accessibleName: "View cart, 0 items", hidden: true,
+  });
+  assert.deepEqual(cartBadge([{ quantity: 1 }]), {
+    total: 1, count: "1", accessibleName: "View cart, 1 item", hidden: false,
+  });
+  assert.deepEqual(cartBadge([{ quantity: 100 }]), {
+    total: 100, count: "99+", accessibleName: "View cart, 100 items", hidden: false,
+  });
+});
+
+test("shared customer header renders a compact cart icon link and brand-only unavailable menu", async () => {
+  assert.match(customerHeader("menu"), /<span class="brand">Mavis<\/span>/);
+  const menu = await start(createMenuRoutes(database));
+  const unavailableDatabase: MenuDatabase = { queryRows: async () => [] };
+  const unavailable = await start(createMenuRoutes(unavailableDatabase));
+  const cart = await start(createCartRoutes(database));
+  try {
+    const [menuPage, unavailablePage, cartPage] = await Promise.all([
+      fetch(`${menu.base}/menu`).then(response => response.text()),
+      fetch(`${unavailable.base}/menu`).then(response => response.text()),
+      fetch(`${cart.base}/cart`).then(response => response.text()),
+    ]);
+    for (const page of [menuPage, cartPage]) {
+      assert.equal((page.match(/class="cart-link"/g) ?? []).length, 1);
+      assert.doesNotMatch(page, /Review cart|sticky-review/);
+      assert.match(page, /aria-label="View cart, 0 items"/);
+      assert.match(page, /<svg aria-hidden="true"/);
+    }
+    assert.match(unavailablePage, /<span class="brand">Mavis<\/span>/);
+    assert.doesNotMatch(unavailablePage, /<nav|<a\b|<button\b|<form\b/);
+  } finally {
+    await shutdown(menu.server);
+    await shutdown(unavailable.server);
     await shutdown(cart.server);
   }
 });
