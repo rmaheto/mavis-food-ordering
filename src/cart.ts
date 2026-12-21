@@ -1,7 +1,7 @@
 import type { IncomingMessage, ServerResponse } from "node:http";
 import { routeKey } from "./http.ts";
 import type { Routes } from "./http.ts";
-import { pageStyleTag } from "./page-styles.ts";
+import { customerHeader, pageStyleTag } from "./page-styles.ts";
 
 export interface CartDatabase { queryRows(text: string, values?: readonly unknown[]): Promise<unknown[]> }
 export const MAX_CART_QUANTITY = 99;
@@ -10,11 +10,11 @@ const MAX_DATABASE_ID = "9223372036854775807";
 type CartLine = { id: string; quantity: number };
 
 function record(value: unknown): Record<string, unknown> {
-  return typeof value === "object" && value !== null && !Array.isArray(value) ? value as Record<string, unknown> : {};
+  return typeof value === 'object' && value !== null && !Array.isArray(value) ? value as Record<string, unknown> : {};
 }
 
 function itemId(value: unknown): string | undefined {
-  if (typeof value !== "string" && typeof value !== "number") return;
+  if (typeof value !== 'string' && typeof value !== 'number') return;
   const id = String(value);
   if (!/^[1-9][0-9]{0,18}$/.test(id) || id.length === MAX_DATABASE_ID.length && id > MAX_DATABASE_ID) return;
   return id;
@@ -80,13 +80,8 @@ const CART_PAGE = `<!doctype html>
 </head>
 <body>
   <main>
-    <header class="page-header">
-      <h1>Your cart</h1>
-      <nav class="customer-nav" aria-label="Customer navigation">
-        <a href="/menu">Menu</a>
-        <a href="/cart" aria-current="page">Cart</a>
-      </nav>
-    </header>
+    ${customerHeader("cart")}
+    <h1>Your cart</h1>
     <p id="message" role="status" aria-live="polite"></p>
     <ul id="items" class="cart-list"></ul>
     <p id="total"></p>
@@ -98,8 +93,19 @@ const CART_PAGE = `<!doctype html>
       const list = document.getElementById('items');
       const message = document.getElementById('message');
       const total = document.getElementById('total');
+      const badge = document.getElementById('cartBadge');
+      const cartLink = document.getElementById('cartLink');
       let newest = 0;
       const money = p => '£' + (p / 100).toFixed(2);
+
+      function updateCount(lines) {
+        const count = lines.reduce((sum, line) => sum + line.quantity, 0);
+        if (badge) {
+          badge.textContent = count > 99 ? '99+' : String(count);
+          badge.hidden = count === 0;
+        }
+        if (cartLink && typeof cartLink.setAttribute === 'function') cartLink.setAttribute('aria-label', 'View cart, ' + count + (count === 1 ? ' item' : ' items'));
+      }
 
       function read() {
         try {
@@ -134,6 +140,7 @@ const CART_PAGE = `<!doctype html>
       function draw() {
         const request = ++newest;
         const lines = read();
+        updateCount(lines);
         save(lines);
         list.replaceChildren();
         total.textContent = '';
@@ -192,6 +199,7 @@ const CART_PAGE = `<!doctype html>
           const remaining = lines.filter(x => valid.has(x.id));
           if (remaining.length !== lines.length) {
             save(remaining);
+            updateCount(remaining);
             message.textContent = 'Unavailable items were removed from your cart.';
           }
           if (!data.items.length) {

@@ -166,3 +166,48 @@ test("shared design tokens and rendered administrator and customer pages use acc
     await shutdown(cart.server);
   }
 });
+
+import { formatCartCount } from "./page-styles.ts";
+
+test("cart count formatting totals lines, hides zero, caps the badge, and names items accessibly", () => {
+  assert.deepEqual(formatCartCount([{ quantity: 2 }, { quantity: 3 }]), {
+    total: 5,
+    badgeText: "5",
+    hidden: false,
+    accessibleName: "View cart, 5 items",
+  });
+  assert.deepEqual(formatCartCount([]), {
+    total: 0,
+    badgeText: "0",
+    hidden: true,
+    accessibleName: "View cart, 0 items",
+  });
+  assert.equal(formatCartCount([{ quantity: 100 }]).badgeText, "99+");
+  assert.equal(formatCartCount([{ quantity: 1 }]).accessibleName, "View cart, 1 item");
+  assert.equal(formatCartCount([{ quantity: 2 }]).accessibleName, "View cart, 2 items");
+});
+
+test("customer pages render the shared Mavis icon header and compact responsive styles", async () => {
+  const menu = await start(createMenuRoutes(database));
+  const cart = await start(createCartRoutes(database));
+  try {
+    const pages = await Promise.all([
+      fetch(`${menu.base}/menu`).then(response => response.text()),
+      fetch(`${cart.base}/cart`).then(response => response.text()),
+    ]);
+    for (const page of pages) {
+      assert.match(page, /<span class="customer-brand">Mavis<\/span>/);
+      assert.equal((page.match(/class="cart-link"/g) ?? []).length, 1);
+      assert.match(page, /aria-label="View cart, 0 items"/);
+      assert.match(page, /<svg[^>]*aria-hidden="true"/);
+      assert.doesNotMatch(page, /Review cart|sticky-review/);
+    }
+    assert.match(PAGE_STYLES, /\.customer-nav>a\{[^}]*min-width:44px;min-height:44px/);
+    assert.match(PAGE_STYLES, /\.customer-nav>a:focus-visible\{outline:3px solid/);
+    assert.match(PAGE_STYLES, /flex-wrap:nowrap/);
+    assert.match(PAGE_STYLES, /\.customer-header\{display:flex/);
+  } finally {
+    await shutdown(menu.server);
+    await shutdown(cart.server);
+  }
+});
