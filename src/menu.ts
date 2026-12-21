@@ -2,7 +2,7 @@ import type { IncomingMessage, ServerResponse } from "node:http";
 import { routeKey } from "./http.ts";
 import type { Routes } from "./http.ts";
 import { MAX_CART_LINES } from "./cart.ts";
-import { pageStyleTag } from "./page-styles.ts";
+import { customerHeader, pageStyleTag } from "./page-styles.ts";
 
 export interface MenuDatabase {
   queryRows(text: string, values?: readonly unknown[]): Promise<unknown[]>;
@@ -417,30 +417,27 @@ async function publicMenu(database: MenuDatabase, base: string | undefined, res:
 <body>
   <main>
     <header class="menu-header">
-      <h1>Menu</h1>
-      ${canAdd ? `<nav class="customer-nav" aria-label="Customer navigation">
-        <a href="/menu" aria-current="page">Menu</a>
-        <a href="/cart">Cart</a>
-        <a class="cart-link" href="/cart"><span>Review cart</span><span aria-hidden="true">·</span><span id="cartCount" aria-live="polite" aria-atomic="true">0 items</span></a>
-      </nav>` : ''}
+      ${canAdd ? customerHeader("menu") : '<span class="brand">Mavis</span>'}
     </header>
     <p class="status" id="message" role="status" aria-live="polite" aria-atomic="true"></p>
     ${html || '<p class="empty">There are no menu items available right now.</p>'}
-    ${canAdd ? '<aside class="sticky-review"><span>Cart: <span id="stickyCount" aria-live="polite" aria-atomic="true">0 items</span></span><a href="/cart">Review cart</a></aside>' : ''}
   </main>
   <script>
     (() => {
       const key = 'cart-items';
       const message = document.getElementById('message');
       const limit = ${MAX_CART_LINES};
-      const count = document.getElementById('cartCount');
-      const sticky = document.getElementById('stickyCount');
+      const link = document.getElementById('cartLink');
+      const badge = document.getElementById('cartBadge');
 
       function updateCount(lines) {
         const total = lines.reduce((sum, line) => sum + line.quantity, 0);
-        const label = total + (total === 1 ? ' item' : ' items');
-        if (count) count.textContent = label;
-        if (sticky) sticky.textContent = label;
+        const quantity = total + (total === 1 ? ' item' : ' items');
+        if (badge) {
+          badge.textContent = total > 99 ? '99+' : String(total);
+          badge.hidden = total === 0;
+        }
+        if (link && typeof link.setAttribute === 'function') link.setAttribute('aria-label', 'View cart, ' + quantity);
       }
 
       function storedLines() {
