@@ -63,7 +63,7 @@ test("all scripts rendered on the menu, cart and administrator pages parse as Ja
     await shutdown(menu.server);
     await shutdown(cart.server);
   }
-}
+});
 
 for (const withImage of [false, true]) {
   test(`administrator item form saves, ${withImage ? "uploads a chosen image" : "skips image upload"}, resets and refreshes`, async () => {
