@@ -63,7 +63,7 @@ test("all scripts rendered on the menu, cart and administrator pages parse as Ja
     await shutdown(menu.server);
     await shutdown(cart.server);
   }
-});
+}
 
 for (const withImage of [false, true]) {
   test(`administrator item form saves, ${withImage ? "uploads a chosen image" : "skips image upload"}, resets and refreshes`, async () => {
@@ -207,4 +207,11 @@ test("shared customer header renders a compact cart icon link and brand-only una
     await shutdown(unavailable.server);
     await shutdown(cart.server);
   }
+});
+
+test("radio and checkbox controls are inline with a touch target while text inputs stay full width", () => {
+  assert.match(PAGE_STYLES, /form label:has\(input\[type="radio"\]\),form label:has\(input\[type="checkbox"\]\)\{display:flex;min-height:44px;align-items:center/);
+  assert.match(PAGE_STYLES, /input\[type="radio"\]\{width:1\.2rem;height:1\.2rem/);
+  assert.match(PAGE_STYLES, /input:not\(\[type="checkbox"\]\):not\(\[type="radio"\]\):not\(\[type="file"\]\),textarea,select\{width:100%;min-height:44px/);
+  assert.match(PAGE_STYLES, /\.visually-hidden\{position:absolute/);
 });
