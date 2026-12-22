@@ -23,7 +23,8 @@ const MAX_ID = "9223372036854775807";
 const EMPTY_FIELDS: Fields = { name: "", telephone: "", email: "", fulfilment: "", addressLine: "", townCity: "", postcode: "", instructions: "", cart: "[]" };
 
 class ItemConflict extends Error {
-  constructor(readonly items: string[]) { super("items_unavailable"); }
+  readonly items: string[];
+  constructor(items: string[]) { super("items_unavailable"); this.items = items; }
 }
 
 function esc(value: string): string {
