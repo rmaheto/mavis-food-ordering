@@ -39,7 +39,7 @@ function values(overrides: Record<string, string> = {}) {
   return { name: "A Customer", telephone: "+44 1234", email: "", fulfilment: "collection", addressLine: "", townCity: "", postcode: "", instructions: "", cart: JSON.stringify([{ id: "1", quantity: 2 }]), ...overrides };
 }
 async function submit(base: string, fields: Record<string, string>) {
-  return fetch(`${base}/checkout`, { method: "POST", headers: { "content-type": "application/x-www-form-urlencoded" }, body: new URLSearchParams(fields) });
+  return fetch(`${base}/checkout`, { method: "POST", headers: { "content-type": "application/x-www-form-urlencoded" }, body: new URLSearchParams(fields), redirect: "manual" });
 }
 
 test("checkout renders an accessible public form without requesting payment details", async () => {
@@ -81,9 +81,8 @@ test("valid submission creates Pending Acceptance and server-priced item snapsho
   try {
     const response = await submit(base, values({ cart: JSON.stringify([{ id: "1", quantity: 2, pricePence: 1 }]), email: "customer@example.test", instructions: "No onions" }));
     const html = await response.text();
-    assert.equal(response.status, 201);
-    assert.match(html, /received and is pending acceptance/i);
-    assert.match(html, /has not been paid/i);
+    assert.equal(response.status, 303);
+    assert.match(response.headers.get("location") ?? "", /^\/order-confirmation\?orderNumber=MV-[A-F0-9]{24}$/);
     assert.equal(db.transactions, 1);
     assert.match(db.calls[0]?.sql ?? "", /settings WHERE id = true FOR UPDATE/);
     assert.match(db.calls[1]?.sql ?? "", /FOR UPDATE/);
@@ -104,7 +103,7 @@ test("collection snapshots contain no delivery address while delivery persists a
     const second = new FakeCheckoutDatabase(), secondServer = await start(second);
     try {
       const response = await submit(secondServer.base, values({ fulfilment: "delivery", addressLine: "1 Main St", townCity: "York", postcode: "YO1" }));
-      assert.equal(response.status, 201);
+      assert.equal(response.status, 303);
       assert.deepEqual(second.calls[2]?.values.slice(5, 8), ["1 Main St", "York", "YO1"]);
     } finally { await shutdown(secondServer.server); }
   } finally { await shutdown(server); }
@@ -136,7 +135,7 @@ test("ordering disabled, missing items and unavailable items do not insert order
     const { server, base } = await start(db);
     try {
       const response = await submit(base, values());
-      assert.equal(response.status, 503);
+      assert.equal(response.status, db.enabled ? 409 : 503);
       assert.equal(db.calls.some((call) => call.sql.startsWith("INSERT INTO orders")), false);
       assert.equal(db.calls.some((call) => call.sql.startsWith("INSERT INTO order_lines")), false);
     } finally { await shutdown(server); }
@@ -152,5 +151,67 @@ test("order-line failure is surfaced as an unsuccessful submission, never confir
     assert.equal(response.status, 503);
     assert.doesNotMatch(html, /received and is pending acceptance/i);
     assert.match(html, /could not submit this order/i);
+  } finally { await shutdown(server); }
+});
+
+test("successful checkout redirects to display-only confirmation and refresh never creates another order", async () => {
+  const db = new FakeCheckoutDatabase(), { server, base } = await start(db);
+  try {
+    const response = await submit(base, values());
+    const location = response.headers.get("location");
+    assert.equal(response.status, 303);
+    assert.ok(location);
+    const confirmation = await fetch(new URL(location as string, base));
+    const body = await confirmation.text();
+    assert.equal(confirmation.status, 200);
+    assert.match(body, /Order confirmation/);
+    assert.match(body, /pending acceptance/i);
+    assert.match(body, /not been paid/i);
+    assert.match(body, /href="\/menu"/);
+    assert.match(body, /removeItem\('cart-items'\)/);
+    assert.doesNotMatch(body, /customer_phone|delivery_address|order_lines/);
+    const refreshed = await fetch(new URL(location as string, base));
+    assert.equal(refreshed.status, 200);
+    assert.equal(db.transactions, 1);
+    assert.equal(db.calls.filter(call => call.sql.startsWith("INSERT INTO orders")).length, 1);
+  } finally { await shutdown(server); }
+});
+
+test("confirmation safely escapes the redirect order number and checkout summarizes server cart data", async () => {
+  const { server, base } = await start(new FakeCheckoutDatabase());
+  try {
+    const confirmation = await (await fetch(`${base}/order-confirmation?orderNumber=%3Cscript%3E`)).text();
+    assert.match(confirmation, /&lt;script&gt;/);
+    assert.doesNotMatch(confirmation, /<script>$/);
+    const checkout = await (await fetch(`${base}/checkout`)).text();
+    assert.match(checkout, /id="checkout-summary"/);
+    assert.match(checkout, /summary-items/);
+    assert.match(checkout, /summary-total/);
+    assert.match(checkout, /api\/cart\/data/);
+    assert.match(checkout, /item\.name/);
+    assert.match(checkout, /item\.quantity/);
+    assert.match(checkout, /item\.pricePence/);
+    assert.match(checkout, /item\.lineTotalPence/);
+    assert.match(checkout, /cartBadge/);
+    assert.match(checkout, /sessionStorage/);
+    assert.match(checkout, /empty, invalid, or has unavailable items/);
+  } finally { await shutdown(server); }
+});
+
+test("item conflicts name unavailable or missing items and keep entered checkout values", async () => {
+  const db = new FakeCheckoutDatabase(); db.items[0]!.is_available = false;
+  const { server, base } = await start(db);
+  try {
+    const unavailable = await submit(base, values({ name: "Keep This Name" }));
+    const unavailableBody = await unavailable.text();
+    assert.equal(unavailable.status, 409);
+    assert.match(unavailableBody, /Soup/);
+    assert.match(unavailableBody, /value="Keep This Name"/);
+    const missing = await submit(base, values({ cart: JSON.stringify([{ id: "7", quantity: 1 }]), name: "Keep This Name" }));
+    const missingBody = await missing.text();
+    assert.equal(missing.status, 409);
+    assert.match(missingBody, /7/);
+    assert.match(missingBody, /value="Keep This Name"/);
+    assert.equal(db.calls.some(call => call.sql.startsWith("INSERT INTO orders")), false);
   } finally { await shutdown(server); }
 });
