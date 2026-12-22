@@ -241,3 +241,12 @@ test("cart header initializes a single icon link and badge from stored quantity"
     assert.equal(node("cartLink").attributes["aria-label"], "View cart, 5 items");
   } finally { await shutdown(server); }
 });
+
+test("cart checkout link is present in the page and hidden until available lines are loaded", async () => {
+  const { server, base } = await start(new FakeCartDatabase());
+  try {
+    const html = await (await fetch(`${base}/cart`)).text();
+    assert.match(html, /id="checkoutAction" hidden><a href="\/checkout">Checkout<\/a>/);
+    assert.match(clientPage(html), /checkoutAction\.hidden = false/);
+  } finally { await shutdown(server); }
+});

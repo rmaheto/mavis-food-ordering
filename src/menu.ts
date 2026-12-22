@@ -255,7 +255,7 @@ const PAGE = `<!doctype html>
 </html>`;
 
 function send(res: ServerResponse, status: number, body: unknown) {
-  res.writeHead(status, { "content-type": "application/json; charset=utf-8", "cache-control": "no-store" });
+  res.writeHead(status, { 'content-type': 'application/json; charset=utf-8', 'cache-control': 'no-store' });
   res.end(JSON.stringify(body));
 }
 
@@ -341,7 +341,7 @@ async function saveItem(database: MenuDatabase, req: IncomingMessage, res: Serve
   const available = input.available ?? true;
   if (itemId === undefined) {
     const rows = await database.queryRows('INSERT INTO menu_items (category_id, name, description, ingredients, price_pence, is_available) VALUES ($1, $2, $3, $4, $5, $6) RETURNING id', [categoryId, name, description || null, ingredients || null, price, available]);
-    return send(res, 201, { id: String(rec(rows[0]).id) });
+    return send(res, rows.length ? 201 : 409, rows.length ? { id: String(rec(rows[0]).id), name, sortOrder: rec(rows[0]).sort_order } : { error: 'conflict' });
   }
   const rows = await database.queryRows('UPDATE menu_items SET category_id = $1, name = $2, description = $3, ingredients = $4, price_pence = $5, is_available = $6, updated_at = now() WHERE id = $7 RETURNING id', [categoryId, name, description || null, ingredients || null, price, available, itemId]);
   send(res, rows.length ? 200 : 404, rows.length ? { id: itemId } : { error: 'not_found' });
@@ -419,6 +419,7 @@ async function publicMenu(database: MenuDatabase, base: string | undefined, res:
     <header class="menu-header">
       ${canAdd ? customerHeader("menu") : '<span class="brand">Mavis</span>'}
     </header>
+    <h1 class="visually-hidden">Menu</h1>
     <p class="status" id="message" role="status" aria-live="polite" aria-atomic="true"></p>
     ${html || '<p class="empty">There are no menu items available right now.</p>'}
   </main>
