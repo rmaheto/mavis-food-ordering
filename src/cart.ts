@@ -85,6 +85,7 @@ const CART_PAGE = `<!doctype html>
     <p id="message" role="status" aria-live="polite"></p>
     <ul id="items" class="cart-list"></ul>
     <p id="total"></p>
+    <p id="checkoutAction" hidden><a href="/checkout">Checkout</a></p>
     <p><a href="/menu">Back to menu</a></p>
   </main>
   <script>
@@ -95,6 +96,7 @@ const CART_PAGE = `<!doctype html>
       const total = document.getElementById('total');
       const link = document.getElementById('cartLink');
       const badge = document.getElementById('cartBadge');
+      const checkoutAction = document.getElementById('checkoutAction');
       let newest = 0;
       const money = p => '£' + (p / 100).toFixed(2);
 
@@ -142,6 +144,7 @@ const CART_PAGE = `<!doctype html>
         const request = ++newest;
         const lines = read();
         updateBadge(lines);
+        checkoutAction.hidden = true;
         save(lines);
         list.replaceChildren();
         total.textContent = '';
@@ -206,7 +209,10 @@ const CART_PAGE = `<!doctype html>
           if (!data.items.length) {
             message.className = 'empty';
             message.textContent = 'Your cart is empty. Menu availability may have changed.';
-          } else total.textContent = 'Indicative total: ' + money(data.totalPence);
+          } else {
+            total.textContent = 'Indicative total: ' + money(data.totalPence);
+            checkoutAction.hidden = false;
+          }
         }).catch(() => {
           if (request === newest) message.textContent = 'Cart details could not be loaded. Please try again.';
         });
