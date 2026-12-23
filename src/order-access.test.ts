@@ -1,5 +1,6 @@
 import test from "node:test";
 import assert from "node:assert/strict";
+import { Script, runInNewContext } from "node:vm";
 import { createHash, randomBytes } from "node:crypto";
 import { readFileSync } from "node:fs";
 import { request as httpRequest } from "node:http";
@@ -37,6 +38,18 @@ function post(port: number, body: string, headers: Record<string, string> = { "c
   });
 }
 
+function get(port: number, path: string): Promise<{ status: number; body: string; headers: Record<string, string | string[] | undefined> }> {
+  return new Promise((resolve, reject) => {
+    const req = httpRequest({ host: "127.0.0.1", port, path, method: "GET" }, (res) => {
+      const chunks: Buffer[] = [];
+      res.on("data", (chunk: Buffer) => chunks.push(chunk));
+      res.on("end", () => resolve({ status: res.statusCode ?? 0, body: Buffer.concat(chunks).toString("utf8"), headers: res.headers }));
+    });
+    req.on("error", reject);
+    req.end();
+  });
+}
+
 function scriptedDatabase() {
   const calls: { text: string; values: readonly unknown[] }[] = [];
   const state = new Map<string, { count: number; locked: boolean }>();
@@ -57,8 +70,8 @@ function scriptedDatabase() {
         state.set(key, entry);
         return [{ locked: entry.locked }];
       }
-      if (text.startsWith("SELECT status FROM orders")) {
-        return values[0] === ORDER && values[1] === PHONE ? [{ status: "Ready" }] : [];
+      if (text.startsWith("SELECT status, fulfilment_method FROM orders")) {
+        return values[0] === ORDER && values[1] === PHONE ? [{ status: "Ready", fulfilment_method: "collection" }] : [];
       }
       return [];
     },
@@ -78,7 +91,7 @@ test("status responses reveal only status and success deletes the hashed key", a
   await withHarness(db, async (port) => {
     const response = await post(port, validBody);
     assert.equal(response.status, 200);
-    assert.deepEqual(JSON.parse(response.body), { status: "Ready" });
+    assert.deepEqual(JSON.parse(response.body), { status: "Ready", fulfilmentMethod: "collection" });
   });
   assert.deepEqual(calls[0]?.values, [GLOBAL_KEY]);
   assert.deepEqual(calls[1]?.values, [orderKey(ORDER)]);
@@ -117,7 +130,7 @@ test("the fifth failed attempt is locked and later requests never reach the orde
   await withHarness(db, async (port) => {
     for (let i = 0; i < 6; i += 1) assert.equal((await post(port, JSON.stringify({ orderNumber: ORDER, telephoneNumber: "wrong" }))).status, i < 4 ? 404 : 429);
   });
-  assert.equal(calls.filter((call) => call.text.startsWith("SELECT status FROM orders")).length, 4);
+  assert.equal(calls.filter((call) => call.text.startsWith("SELECT status, fulfilment_method FROM orders")).length, 4);
   assert.equal(calls.filter((call) => call.text.includes("INSERT INTO order_lookup_attempts")).length, 12);
 });
 
@@ -230,7 +243,7 @@ test("integration: 60 parallel incorrect guesses allow at most five per-order lo
     await insertOrder(database, orderNumber);
     let lookups = 0;
     const wrapped: OrderAccessDatabase = { queryRows: async (text, values) => {
-      if (text.startsWith("SELECT status FROM orders")) lookups += 1;
+      if (text.startsWith("SELECT status, fulfilment_method FROM orders")) lookups += 1;
       return database.queryRows(text, values);
     } };
     await withHarness(wrapped, async (port) => {
@@ -283,8 +296,115 @@ test("integration: a matching customer pair returns status only and clears the a
     await withHarness(database, async (port) => {
       const result = await post(port, JSON.stringify({ orderNumber, telephoneNumber: PHONE }));
       assert.equal(result.status, 200);
-      assert.deepEqual(JSON.parse(result.body), { status: "Ready" });
+      assert.deepEqual(JSON.parse(result.body), { status: "Ready", fulfilmentMethod: "collection" });
     });
     assert.deepEqual(await database.queryRows("SELECT order_key FROM order_lookup_attempts WHERE order_key = $1", [key]), []);
   });
+});
+
+test("order status page returns the shared styled form without querying or exposing stored order data", async () => {
+  let queries = 0;
+  const db: OrderAccessDatabase = { queryRows: async () => { queries += 1; return [{ order_number: "PRIVATE", status: "Completed" }]; } };
+  await withHarness(db, async (port) => {
+    const response = await get(port, "/order-status?orderNumber=PRIVATE");
+    assert.equal(response.status, 200);
+    assert.match(response.body, /name="orderNumber"/);
+    assert.match(response.body, /name="telephoneNumber"/);
+    assert.match(response.body, /href="\/order-status" aria-current="page">Order status/);
+    assert.match(response.body, /href="\/api\/orders\/status|fetch\('\/api\/orders\/status'/);
+    assert.doesNotMatch(response.body, /PRIVATE/);
+    assert.equal(response.headers["cache-control"], "no-store");
+    assert.equal(response.headers["x-content-type-options"], "nosniff");
+    assert.equal(response.headers["referrer-policy"], "no-referrer");
+    assert.equal(queries, 0);
+    const source = [...response.body.matchAll(/<script>([\s\S]*?)<\/script>/g)][0]?.[1];
+    assert.ok(source);
+    new Script(source);
+  });
+});
+
+test("order status client shows Ready fulfilment and gives every failure the same generic message", async () => {
+  const started = await harness({ queryRows: async () => [] });
+  try {
+    const page = await get(started.port, "/order-status");
+    const source = [...page.body.matchAll(/<script>([\s\S]*?)<\/script>/g)][0]?.[1];
+    assert.ok(source);
+    async function execute(fetchMock: (url: string, init: any) => Promise<any>): Promise<{ message: string; sent: any }> {
+      let submit: ((event: any) => Promise<void>) | undefined;
+      const message = { textContent: "" };
+      const form: any = {
+        elements: { orderNumber: { value: "entered-order" }, telephoneNumber: { value: "entered-phone" } },
+        addEventListener(_type: string, handler: (event: any) => Promise<void>) { submit = handler; },
+      };
+      runInNewContext(source as string, { document: { getElementById(id: string) { return id === "statusForm" ? form : message; } }, fetch: fetchMock, JSON, Error });
+      assert.ok(submit);
+      let prevented = false;
+      await submit({ preventDefault() { prevented = true; } });
+      assert.equal(prevented, true);
+      return { message: message.textContent, sent: undefined };
+    }
+    for (const [method, expected] of [["collection", "Ready for collection"], ["delivery", "Ready for delivery"]]) {
+      let sent: any;
+      const result = await execute(async (url, init) => {
+        sent = { url, init };
+        return { ok: true, json: async () => ({ status: "Ready", fulfilmentMethod: method }) };
+      });
+      assert.equal(result.message, expected);
+      assert.equal(sent.url, "/api/orders/status");
+      assert.deepEqual(JSON.parse(sent.init.body), { orderNumber: "entered-order", telephoneNumber: "entered-phone" });
+    }
+    const failures: ((url: string, init: any) => Promise<any>)[] = [
+      async () => ({ ok: false, json: async () => ({ error: "not_found" }) }),
+      async () => ({ ok: false, json: async () => ({ error: "invalid_request" }) }),
+      async () => ({ ok: false, json: async () => ({ error: "rate_limited" }) }),
+      async () => { throw new Error("network"); },
+    ];
+    const messages: string[] = [];
+    for (const failure of failures) messages.push((await execute(failure)).message);
+    assert.deepEqual(messages, Array(messages.length).fill("We could not find an order with those details."));
+    assert.equal(messages.length, 4);
+  } finally {
+    await shutdown(started.server);
+  }
+});
+
+test("matching lookup selects only status and fulfilment method", async () => {
+  const { db, calls } = scriptedDatabase();
+  await withHarness(db, async (port) => { assert.equal((await post(port, validBody)).status, 200); });
+  const lookup = calls.find((call) => call.text.includes("FROM orders"));
+  assert.equal(lookup?.text, "SELECT status, fulfilment_method FROM orders WHERE order_number = $1 AND btrim(customer_phone) = $2");
+});
+
+test("empty order status fields show the generic message without calling the endpoint", async () => {
+  const started = await harness({ queryRows: async () => [] });
+  try {
+    const page = await get(started.port, "/order-status");
+    const source = [...page.body.matchAll(/<script>([\s\S]*?)<\/script>/g)][0]?.[1];
+    assert.ok(source);
+    assert.match(page.body, /<form id="statusForm" novalidate>/);
+    async function submitEmpty(orderNumber: string, telephoneNumber: string): Promise<{ message: string; calls: number }> {
+      let handler: ((event: any) => Promise<void>) | undefined;
+      let calls = 0;
+      const message = { textContent: "" };
+      const form: any = {
+        elements: { orderNumber: { value: orderNumber }, telephoneNumber: { value: telephoneNumber } },
+        addEventListener(_type: string, callback: (event: any) => Promise<void>) { handler = callback; },
+      };
+      runInNewContext(source as string, {
+        document: { getElementById(id: string) { return id === "statusForm" ? form : message; } },
+        fetch: async () => { calls += 1; return { ok: true, json: async () => ({ status: "Completed" }) }; },
+        JSON, Error,
+      });
+      assert.ok(handler);
+      await handler({ preventDefault() {} });
+      return { message: message.textContent, calls };
+    }
+    for (const [orderNumber, telephoneNumber] of [["", "phone"], ["order", ""], [" ", "phone"], ["order", " \t"]]) {
+      assert.deepEqual(await submitEmpty(orderNumber, telephoneNumber), {
+        message: "We could not find an order with those details.", calls: 0,
+      });
+    }
+  } finally {
+    await shutdown(started.server);
+  }
 });

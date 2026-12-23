@@ -2,12 +2,14 @@ import { createHash } from "node:crypto";
 import type { IncomingMessage, ServerResponse } from "node:http";
 import { routeKey } from "./http.ts";
 import type { Routes } from "./http.ts";
+import { customerHeader, pageStyleTag } from "./page-styles.ts";
 
 const BODY_LIMIT = 8192;
 const GENERIC_BAD_REQUEST = { error: "invalid_request" };
 const GENERIC_NOT_FOUND = { error: "not_found" };
 const GENERIC_RATE_LIMIT = { error: "rate_limited" };
 const GLOBAL_LIMIT_KEY = createHash("sha256").update("order-lookup-global-rate-limit-v1").digest("hex");
+const FAILURE_MESSAGE = "We could not find an order with those details.";
 
 export interface OrderAccessDatabase {
   queryRows(text: string, values?: readonly unknown[]): Promise<unknown[]>;
@@ -150,6 +152,12 @@ WHERE updated_at < now() - interval '24 hours'
   AND (locked_until IS NULL OR locked_until <= now())
   AND order_key <> $1`;
 
+function statusPage(res: ServerResponse): void {
+  const body = `<!doctype html><html lang="en"><head><meta charset="utf-8"><meta name="viewport" content="width=device-width,initial-scale=1"><title>Order status</title>${pageStyleTag()}</head><body><main><header class="page-header">${customerHeader("order-status")}</header><h1>Order status</h1><p>Enter your order number and telephone number to check its progress.</p><form id="statusForm" novalidate><label for="orderNumber">Order number<input id="orderNumber" name="orderNumber" type="text" autocomplete="off" required></label><label for="telephoneNumber">Telephone number<input id="telephoneNumber" name="telephoneNumber" type="tel" autocomplete="tel" required></label><button type="submit">Check order status</button></form><p id="statusMessage" role="status" aria-live="polite"></p></main><script>(()=>{const form=document.getElementById('statusForm'),message=document.getElementById('statusMessage');const failure='${FAILURE_MESSAGE}';form.addEventListener('submit',async event=>{event.preventDefault();message.textContent='';if(!form.elements.orderNumber.value.trim()||!form.elements.telephoneNumber.value.trim()){message.textContent=failure;return}try{const response=await fetch('/api/orders/status',{method:'POST',headers:{'content-type':'application/json'},body:JSON.stringify({orderNumber:form.elements.orderNumber.value,telephoneNumber:form.elements.telephoneNumber.value})});if(!response.ok)throw Error();const data=await response.json();if(!data||typeof data.status!=='string')throw Error();let text;if(data.status==='Pending Acceptance')text='Received and waiting for acceptance';else if(data.status==='Confirmed'||data.status==='Preparing'||data.status==='Completed'||data.status==='Declined')text=data.status;else if(data.status==='Ready'&&(data.fulfilmentMethod==='collection'||data.fulfilmentMethod==='delivery'))text=data.fulfilmentMethod==='collection'?'Ready for collection':'Ready for delivery';else throw Error();message.textContent=text}catch{message.textContent=failure}})})()</script></body></html>`;
+  res.writeHead(200, { "content-type": "text/html; charset=utf-8", "cache-control": "no-store", "x-content-type-options": "nosniff", "referrer-policy": "no-referrer" });
+  res.end(body);
+}
+
 async function status(database: OrderAccessDatabase, req: IncomingMessage, res: ServerResponse): Promise<void> {
   const contentType = req.headers["content-type"];
   if (typeof contentType !== "string" || !/^application\/json(?:\s*;\s*charset\s*=\s*(?:utf-8|"utf-8"))?\s*$/i.test(contentType)) {
@@ -190,7 +198,7 @@ async function status(database: OrderAccessDatabase, req: IncomingMessage, res: 
   }
 
   const orders = await database.queryRows(
-    "SELECT status FROM orders WHERE order_number = $1 AND btrim(customer_phone) = $2",
+    "SELECT status, fulfilment_method FROM orders WHERE order_number = $1 AND btrim(customer_phone) = $2",
     [orderNumber, telephoneNumber],
   );
   const order = record(orders[0]);
@@ -199,11 +207,12 @@ async function status(database: OrderAccessDatabase, req: IncomingMessage, res: 
     return;
   }
   await database.queryRows("DELETE FROM order_lookup_attempts WHERE order_key = $1", [key]);
-  sendJson(res, 200, { status: order["status"] });
+  sendJson(res, 200, { status: order["status"], fulfilmentMethod: order["fulfilment_method"] });
 }
 
 export function createOrderAccessRoutes(database: OrderAccessDatabase): Routes {
   const routes: Routes = new Map();
+  routes.set(routeKey("GET", "/order-status"), (_req, res) => statusPage(res));
   routes.set(routeKey("POST", "/api/orders/status"), (req, res) => status(database, req, res));
   return routes;
 }

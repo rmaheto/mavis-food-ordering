@@ -215,3 +215,10 @@ test("radio and checkbox controls are inline with a touch target while text inpu
   assert.match(PAGE_STYLES, /input:not\(\[type="checkbox"\]\):not\(\[type="radio"\]\):not\(\[type="file"\]\),textarea,select\{width:100%;min-height:44px/);
   assert.match(PAGE_STYLES, /\.visually-hidden\{position:absolute/);
 });
+
+test("customer header places Order status after Menu and marks its active value", () => {
+  const header = customerHeader("order-status");
+  assert.match(header, /<a href="\/menu">Menu<\/a>\s*<a href="\/order-status" aria-current="page">Order status<\/a>/);
+  assert.match(customerHeader("menu"), /href="\/menu" aria-current="page">Menu/);
+  assert.match(customerHeader("cart"), /href="\/cart" aria-label="View cart, 0 items" aria-current="page"/);
+});
