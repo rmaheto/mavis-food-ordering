@@ -47,10 +47,11 @@ export function cartBadge(lines: readonly { quantity: number }[]): CartBadge {
   return { total, count: total > 99 ? "99+" : String(total), accessibleName: `View cart, ${quantity}`, hidden: total === 0 };
 }
 
-export function customerHeader(active: "menu" | "cart"): string {
+export function customerHeader(active: "menu" | "cart" | "order-status"): string {
   return `<span class="brand">Mavis</span>
       <nav class="customer-nav" aria-label="Customer navigation">
         <a href="/menu"${active === "menu" ? ' aria-current="page"' : ""}>Menu</a>
+        <a href="/order-status"${active === "order-status" ? ' aria-current="page"' : ""}>Order status</a>
         <a class="cart-link" id="cartLink" href="/cart" aria-label="View cart, 0 items"${active === "cart" ? ' aria-current="page"' : ""}>
           <svg aria-hidden="true" viewBox="0 0 24 24"><path d="M3 4h2l2.2 11.1a2 2 0 0 0 2 1.6h8.9a2 2 0 0 0 2-1.6L22 8H6"/><circle cx="10" cy="20" r="1"/><circle cx="18" cy="20" r="1"/></svg>
           <span class="cart-badge" id="cartBadge" aria-hidden="true" hidden>0</span>
