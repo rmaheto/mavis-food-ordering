@@ -439,3 +439,11 @@ test("administrator page styles category and item names to wrap anywhere", async
     assert.match(html, /#items>li,#categories>li\{[^}]*overflow-wrap:anywhere/);
   } finally { await shutdown(server); }
 });
+
+test("Orders link is inside the signed-in management area", async () => {
+  const { server, base } = await start(new FakeMenuDatabase());
+  try {
+    const html = await (await fetch(`${base}/admin`)).text();
+    assert.match(html, /<div id="management" hidden>\s*<a href="\/admin\/orders">Orders<\/a>\s*<button id="signout"/);
+  } finally { await shutdown(server); }
+});
