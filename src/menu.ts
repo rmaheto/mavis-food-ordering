@@ -32,6 +32,11 @@ const PAGE = `<!doctype html>
       <a href="/admin/orders">Orders</a>
       <button id="signout" type="button">Sign out</button>
       <section>
+        <h2>Order acceptance</h2>
+        <p id="orderingStatus">Checking order acceptance…</p>
+        <button id="orderingToggle" type="button">Pause orders</button>
+      </section>
+      <section>
         <h2>Categories</h2>
         <form id="categoryForm">
           <label>New category name <input name="name" required maxlength="100"></label>
@@ -97,6 +102,21 @@ const PAGE = `<!doctype html>
         categories = data.categories;
         items = data.items;
         draw();
+      }
+
+      async function refreshOrdering() {
+        const data = await api('/admin/api/ordering');
+        $('orderingStatus').textContent = data.enabled ? 'Orders are currently being accepted.' : 'Orders are not currently being accepted.';
+        $('orderingToggle').textContent = data.enabled ? 'Pause orders' : 'Resume orders';
+      }
+
+      async function toggleOrdering() {
+        try {
+          const status = await api('/admin/api/ordering');
+          await api('/admin/api/ordering', 'POST', { enabled: !status.enabled });
+          await refreshOrdering();
+          message('Order acceptance updated.');
+        } catch (error) { message(error.message); }
       }
 
       function draw() {
@@ -186,6 +206,8 @@ const PAGE = `<!doctype html>
         $('cancelEdit').hidden = true;
       }
 
+      $('orderingToggle').onclick = toggleOrdering;
+
       $('loginForm').onsubmit = async event => {
         event.preventDefault();
         const f = event.currentTarget;
@@ -200,6 +222,7 @@ const PAGE = `<!doctype html>
           $('login').hidden = true;
           $('management').hidden = false;
           await refresh();
+          await refreshOrdering();
           message('Signed in.');
         } catch (error) { message(error.message); }
       };
@@ -386,10 +409,20 @@ function thumb(base: string | undefined, reference: unknown): string | undefined
   return `${base.replace(/\/+$/, '')}/${parts.map(encodeURIComponent).join('/')}`;
 }
 
+async function orderingEnabled(database: MenuDatabase): Promise<boolean> {
+  try {
+    const rows = await database.queryRows('SELECT ordering_enabled FROM ordering_status');
+    return rec(rows[0]).ordering_enabled === true;
+  } catch {
+    return false;
+  }
+}
+
 async function publicMenu(database: MenuDatabase, base: string | undefined, res: ServerResponse) {
-  const [categoryRows, itemRows] = await Promise.all([
+  const [categoryRows, itemRows, acceptsOrders] = await Promise.all([
     database.queryRows('SELECT id, name, sort_order FROM categories ORDER BY sort_order, id'),
     database.queryRows('SELECT m.id, m.category_id, m.name, m.price_pence, m.is_available, m.thumbnail_ref FROM menu_items m LEFT JOIN categories c ON c.id = m.category_id ORDER BY c.sort_order NULLS LAST, c.id NULLS LAST, m.name, m.id'),
+    orderingEnabled(database),
   ]);
   const categories = categoryRows.map(rec), items = itemRows.map(rec);
   const groups = categories.map(category => ({ name: category.name, items: items.filter(item => String(item.category_id) === String(category.id)) }));
@@ -399,14 +432,14 @@ async function publicMenu(database: MenuDatabase, base: string | undefined, res:
     const source = thumb(base, item.thumbnail_ref);
     const price = Number(item.price_pence);
     const id = validId(item.id);
-    const available = item.is_available === true;
+    const available = acceptsOrders && item.is_available === true;
     const name = esc(item.name);
     const photo = source
       ? `<img width="320" height="240" src="${esc(source)}" alt="" loading="lazy">`
       : `<div class="fallback" role="img" aria-label="Thumbnail unavailable">${esc(String(item.name ?? '').slice(0, 1) || '?')}</div>`;
     return `<li class="${available ? '' : 'unavailable'}">${photo}<h3>${name}</h3><p>${Number.isSafeInteger(price) && price >= 0 ? '£' + (price / 100).toFixed(2) : 'Price unavailable'} · ${available ? 'Available' : 'Unavailable'}</p>${available && id ? `<form class="add" data-id="${id}"><label>Quantity <input name="quantity" type="number" min="1" max="99" value="1" required aria-label="Quantity for ${name}"></label><button type="submit">Add to cart</button></form>` : ''}</li>`;
   }).join('')}</ul>` : '<p class="empty">There are no items in this category yet.</p>'}</section>`).join('');
-  const canAdd = items.some(item => item.is_available === true && validId(item.id));
+  const canAdd = acceptsOrders && items.some(item => item.is_available === true && validId(item.id));
   const page = `<!doctype html>
 <html lang="en">
 <head>
@@ -421,6 +454,7 @@ async function publicMenu(database: MenuDatabase, base: string | undefined, res:
       ${canAdd ? customerHeader("menu") : '<span class="brand">Mavis</span>'}
     </header>
     <h1 class="visually-hidden">Menu</h1>
+    ${acceptsOrders ? '' : '<p class="status" role="status">We are not currently accepting orders.</p>'}
     <p class="status" id="message" role="status" aria-live="polite" aria-atomic="true"></p>
     ${html || '<p class="empty">There are no menu items available right now.</p>'}
   </main>
@@ -493,6 +527,20 @@ async function publicMenu(database: MenuDatabase, base: string | undefined, res:
   res.end(page);
 }
 
+async function getOrdering(database: MenuDatabase, res: ServerResponse) {
+  send(res, 200, { enabled: await orderingEnabled(database) });
+}
+
+async function setOrdering(database: MenuDatabase, req: IncomingMessage, res: ServerResponse) {
+  const input = await body(req);
+  if (!input || Object.keys(input).length !== 1 || !Object.hasOwn(input, 'enabled') || typeof input.enabled !== 'boolean') {
+    return send(res, 400, { error: 'invalid_request' });
+  }
+  const rows = await database.queryRows('UPDATE settings SET ordering_enabled = $1 WHERE id = true RETURNING ordering_enabled', [input.enabled]);
+  if (!rows.length) return send(res, 503, { error: 'unavailable' });
+  send(res, 200, { enabled: rec(rows[0]).ordering_enabled === true });
+}
+
 export function createMenuRoutes(database: MenuDatabase, imageBaseUrl?: string): Routes {
   const routes: Routes = new Map();
   routes.set(routeKey('GET', '/admin'), (_req, res) => {
@@ -500,6 +548,8 @@ export function createMenuRoutes(database: MenuDatabase, imageBaseUrl?: string):
     res.end(PAGE);
   });
   routes.set(routeKey('GET', '/admin/api/menu'), (_req, res) => getMenu(database, res));
+  routes.set(routeKey('GET', '/admin/api/ordering'), (_req, res) => getOrdering(database, res));
+  routes.set(routeKey('POST', '/admin/api/ordering'), (req, res) => setOrdering(database, req, res));
   routes.set(routeKey('POST', '/admin/api/menu/items'), (req, res) => saveItem(database, req, res));
   routes.set(routeKey('POST', '/admin/api/menu/categories'), (req, res) => category(database, req, res, 'create'));
   routes.set(routeKey('POST', '/admin/api/menu/categories/rename'), (req, res) => category(database, req, res, 'rename'));
