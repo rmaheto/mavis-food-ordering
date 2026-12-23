@@ -51,6 +51,7 @@ test("admin ordering switch requires an authenticated session and CSRF token and
 
 test("public menu remains visible with a clear banner and no ordering controls while off, and offers controls while on", async () => {
   const db = new FakeMenuDatabase(), { server, base } = await start(db);
+  db.enabled = false;
   try {
     let page = await (await fetch(`${base}/menu`)).text();
     assert.match(page, /Soup/);
