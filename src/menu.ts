@@ -409,21 +409,27 @@ function thumb(base: string | undefined, reference: unknown): string | undefined
   return `${base.replace(/\/+$/, '')}/${parts.map(encodeURIComponent).join('/')}`;
 }
 
-async function orderingEnabled(database: MenuDatabase): Promise<boolean> {
+async function orderingState(database: MenuDatabase): Promise<{ enabled: boolean; missing: boolean }> {
   try {
     const rows = await database.queryRows('SELECT ordering_enabled FROM ordering_status');
-    return rec(rows[0]).ordering_enabled === true;
+    if (!rows.length) return { enabled: false, missing: true };
+    return { enabled: rec(rows[0]).ordering_enabled === true, missing: false };
   } catch {
-    return false;
+    return { enabled: false, missing: false };
   }
 }
 
+async function orderingEnabled(database: MenuDatabase): Promise<boolean> {
+  return (await orderingState(database)).enabled;
+}
+
 async function publicMenu(database: MenuDatabase, base: string | undefined, res: ServerResponse) {
-  const [categoryRows, itemRows, acceptsOrders] = await Promise.all([
+  const [categoryRows, itemRows, ordering] = await Promise.all([
     database.queryRows('SELECT id, name, sort_order FROM categories ORDER BY sort_order, id'),
     database.queryRows('SELECT m.id, m.category_id, m.name, m.price_pence, m.is_available, m.thumbnail_ref FROM menu_items m LEFT JOIN categories c ON c.id = m.category_id ORDER BY c.sort_order NULLS LAST, c.id NULLS LAST, m.name, m.id'),
-    orderingEnabled(database),
+    orderingState(database),
   ]);
+  const acceptsOrders = ordering.enabled;
   const categories = categoryRows.map(rec), items = itemRows.map(rec);
   const groups = categories.map(category => ({ name: category.name, items: items.filter(item => String(item.category_id) === String(category.id)) }));
   const uncategorised = items.filter(item => item.category_id === null || !groups.some(group => group.items.includes(item)));
@@ -440,6 +446,7 @@ async function publicMenu(database: MenuDatabase, base: string | undefined, res:
     return `<li class="${available ? '' : 'unavailable'}">${photo}<h3>${name}</h3><p>${Number.isSafeInteger(price) && price >= 0 ? '£' + (price / 100).toFixed(2) : 'Price unavailable'} · ${available ? 'Available' : 'Unavailable'}</p>${available && id ? `<form class="add" data-id="${id}"><label>Quantity <input name="quantity" type="number" min="1" max="99" value="1" required aria-label="Quantity for ${name}"></label><button type="submit">Add to cart</button></form>` : ''}</li>`;
   }).join('')}</ul>` : '<p class="empty">There are no items in this category yet.</p>'}</section>`).join('');
   const canAdd = acceptsOrders && items.some(item => item.is_available === true && validId(item.id));
+  const showCustomerHeader = canAdd || (ordering.missing && items.some(item => validId(item.id)));
   const page = `<!doctype html>
 <html lang="en">
 <head>
@@ -451,7 +458,7 @@ async function publicMenu(database: MenuDatabase, base: string | undefined, res:
 <body>
   <main>
     <header class="menu-header">
-      ${canAdd ? customerHeader("menu") : '<span class="brand">Mavis</span>'}
+      ${showCustomerHeader ? customerHeader("menu") : '<span class="brand">Mavis</span>'}
     </header>
     <h1 class="visually-hidden">Menu</h1>
     ${acceptsOrders ? '' : '<p class="status" role="status">We are not currently accepting orders.</p>'}
