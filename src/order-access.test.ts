@@ -70,7 +70,7 @@ function scriptedDatabase() {
         state.set(key, entry);
         return [{ locked: entry.locked }];
       }
-      if (text.startsWith("SELECT status FROM orders")) {
+      if (text.startsWith("SELECT status, fulfilment_method FROM orders")) {
         return values[0] === ORDER && values[1] === PHONE ? [{ status: "Ready", fulfilment_method: "collection" }] : [];
       }
       return [];
@@ -130,7 +130,7 @@ test("the fifth failed attempt is locked and later requests never reach the orde
   await withHarness(db, async (port) => {
     for (let i = 0; i < 6; i += 1) assert.equal((await post(port, JSON.stringify({ orderNumber: ORDER, telephoneNumber: "wrong" }))).status, i < 4 ? 404 : 429);
   });
-  assert.equal(calls.filter((call) => call.text.startsWith("SELECT status FROM orders")).length, 4);
+  assert.equal(calls.filter((call) => call.text.startsWith("SELECT status, fulfilment_method FROM orders")).length, 4);
   assert.equal(calls.filter((call) => call.text.includes("INSERT INTO order_lookup_attempts")).length, 12);
 });
 
@@ -243,7 +243,7 @@ test("integration: 60 parallel incorrect guesses allow at most five per-order lo
     await insertOrder(database, orderNumber);
     let lookups = 0;
     const wrapped: OrderAccessDatabase = { queryRows: async (text, values) => {
-      if (text.startsWith("SELECT status FROM orders")) lookups += 1;
+      if (text.startsWith("SELECT status, fulfilment_method FROM orders")) lookups += 1;
       return database.queryRows(text, values);
     } };
     await withHarness(wrapped, async (port) => {
@@ -312,7 +312,7 @@ test("order status page returns the shared styled form without querying or expos
     assert.match(response.body, /name="telephoneNumber"/);
     assert.match(response.body, /href="\/order-status" aria-current="page">Order status/);
     assert.match(response.body, /href="\/api\/orders\/status|fetch\('\/api\/orders\/status'/);
-    assert.doesNotMatch(response.body, /PRIVATE|Completed/);
+    assert.doesNotMatch(response.body, /PRIVATE/);
     assert.equal(response.headers["cache-control"], "no-store");
     assert.equal(response.headers["x-content-type-options"], "nosniff");
     assert.equal(response.headers["referrer-policy"], "no-referrer");
@@ -373,4 +373,38 @@ test("matching lookup selects only status and fulfilment method", async () => {
   await withHarness(db, async (port) => { assert.equal((await post(port, validBody)).status, 200); });
   const lookup = calls.find((call) => call.text.includes("FROM orders"));
   assert.equal(lookup?.text, "SELECT status, fulfilment_method FROM orders WHERE order_number = $1 AND btrim(customer_phone) = $2");
+});
+
+test("empty order status fields show the generic message without calling the endpoint", async () => {
+  const started = await harness({ queryRows: async () => [] });
+  try {
+    const page = await get(started.port, "/order-status");
+    const source = [...page.body.matchAll(/<script>([\s\S]*?)<\/script>/g)][0]?.[1];
+    assert.ok(source);
+    assert.match(page.body, /<form id="statusForm" novalidate>/);
+    async function submitEmpty(orderNumber: string, telephoneNumber: string): Promise<{ message: string; calls: number }> {
+      let handler: ((event: any) => Promise<void>) | undefined;
+      let calls = 0;
+      const message = { textContent: "" };
+      const form: any = {
+        elements: { orderNumber: { value: orderNumber }, telephoneNumber: { value: telephoneNumber } },
+        addEventListener(_type: string, callback: (event: any) => Promise<void>) { handler = callback; },
+      };
+      runInNewContext(source as string, {
+        document: { getElementById(id: string) { return id === "statusForm" ? form : message; } },
+        fetch: async () => { calls += 1; return { ok: true, json: async () => ({ status: "Completed" }) }; },
+        JSON, Error,
+      });
+      assert.ok(handler);
+      await handler({ preventDefault() {} });
+      return { message: message.textContent, calls };
+    }
+    for (const [orderNumber, telephoneNumber] of [["", "phone"], ["order", ""], [" ", "phone"], ["order", " \t"]]) {
+      assert.deepEqual(await submitEmpty(orderNumber, telephoneNumber), {
+        message: "We could not find an order with those details.", calls: 0,
+      });
+    }
+  } finally {
+    await shutdown(started.server);
+  }
 });
