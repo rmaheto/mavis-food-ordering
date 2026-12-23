@@ -26,6 +26,7 @@ class ItemConflict extends Error {
   readonly items: string[];
   constructor(items: string[]) { super("items_unavailable"); this.items = items; }
 }
+class OrderingDisabled extends Error { constructor() { super("ordering_disabled"); } }
 
 function esc(value: string): string {
   return value.replace(/[&<>"']/g, (char) => ({ "&": "&amp;", "<": "&lt;", ">": "&gt;", '"': "&quot;", "'": "&#39;" })[char] ?? char);
@@ -84,13 +85,16 @@ function field(name: keyof Fields, label: string, fields: Fields, errors: Errors
   const id = `field-${name}`;
   return `<label for="${id}">${label}${required ? " (required)" : ""}<input id="${id}" name="${name}" type="${type}" value="${esc(fields[name])}"${required ? " required" : ""}${error ? ` aria-invalid="true" aria-describedby="error-${name}"` : ""}></label>${error ? `<p class="error" id="error-${name}" role="alert">${esc(error)}</p>` : ""}`;
 }
+function renderUnavailable(): string {
+  return `<!doctype html><html lang="en"><head><meta charset="utf-8"><meta name="viewport" content="width=device-width,initial-scale=1"><title>Checkout unavailable</title>${pageStyleTag()}</head><body><main><header class="page-header">${customerHeader("cart")}</header><h1>Checkout unavailable</h1><p class="error" role="status">New orders are currently unavailable. Please try again later.</p><p><a href="/menu">View the menu</a></p><p><a href="/cart">Return to cart</a></p></main></body></html>`;
+}
 function render(fields: Fields, errors: Errors, notice = ""): string {
   const fulfilError = errors.fulfilment;
   return `<!doctype html><html lang="en"><head><meta charset="utf-8"><meta name="viewport" content="width=device-width,initial-scale=1"><title>Checkout</title>${pageStyleTag()}</head><body><main><header class="page-header">${customerHeader("cart")}</header><h1>Checkout</h1>${notice ? `<p class="success" role="status">${esc(notice)}</p>` : ""}<p class="muted">Your order is not paid for when submitted. It will be pending acceptance.</p><section id="checkout-summary"><h2>Order summary</h2><p id="summary-message" class="empty" role="status">Loading your cart…</p><ul id="summary-items"></ul><p id="summary-total"></p></section><form method="post" action="/checkout" novalidate hidden>
 ${field("name", "Name", fields, errors, "text", true)}${field("telephone", "Telephone number", fields, errors, "tel", true)}${field("email", "Email address (optional)", fields, errors, "email")}
 <fieldset><legend>How would you like to receive your order? (required)</legend><label><input type="radio" name="fulfilment" value="collection"${fields.fulfilment === "collection" ? " checked" : ""}> Collection</label><label><input type="radio" name="fulfilment" value="delivery"${fields.fulfilment === "delivery" ? " checked" : ""}> Delivery</label>${fulfilError ? `<p class="error" id="error-fulfilment" role="alert">${esc(fulfilError)}</p>` : ""}</fieldset>
 <section id="delivery-fields"><h2>Delivery address</h2>${field("addressLine", "Address line", fields, errors)}${field("townCity", "Town or city", fields, errors)}${field("postcode", "Postcode", fields, errors)}</section>
-${field("instructions", "Additional instructions (optional)", fields, errors)}<input type="hidden" name="cart" id="cart" value="${esc(fields.cart)}"><div>${errors.cart ? `<p class="error" id="error-cart" role="alert">${esc(errors.cart)}</p>` : ""}</div><button type="submit">Submit order</button></form><p><a href="/cart">Return to cart</a></p></main><script>(()=>{const form=document.querySelector('form'), cart=document.getElementById('cart'), address=document.getElementById('delivery-fields'), message=document.getElementById('summary-message'), list=document.getElementById('summary-items'), total=document.getElementById('summary-total'), badge=document.getElementById('cartBadge'), link=document.getElementById('cartLink');const money=p=>'£'+(p/100).toFixed(2);function fulfil(){const selected=form.querySelector('input[name="fulfilment"]:checked');const delivery=selected&&selected.value==='delivery';address.hidden=!delivery;for(const input of address.querySelectorAll('input'))input.required=!!delivery}form.querySelectorAll('input[name="fulfilment"]').forEach(input=>input.addEventListener('change',fulfil));fulfil();try{const data=JSON.parse(sessionStorage.getItem('cart-items')||'[]');const lines=Array.isArray(data)?data.filter(item=>item&&typeof item.id==='string'&&/^[1-9][0-9]{0,18}$/.test(item.id)&&Number.isSafeInteger(item.quantity)&&item.quantity>0&&item.quantity<=${MAX_CART_QUANTITY}).slice(0,${MAX_CART_LINES}):[];const count=lines.reduce((sum,line)=>sum+line.quantity,0);badge.textContent=count>99?'99+':String(count);badge.hidden=count===0;link.setAttribute('aria-label','View cart, '+count+(count===1?' item':' items'));if(!lines.length){message.textContent='Your cart is empty or invalid. Return to the menu and add available items.';message.className='empty';return}cart.value=JSON.stringify(lines.map(item=>({id:item.id,quantity:item.quantity})));fetch('/api/cart/data',{method:'POST',headers:{'content-type':'application/json'},body:JSON.stringify({items:lines})}).then(async response=>{if(!response.ok)throw Error();return response.json()}).then(data=>{if(!Array.isArray(data.items)||data.items.length!==lines.length||!data.items.length)throw Error();for(const item of data.items){const row=document.createElement('li');const name=document.createElement('strong');const details=document.createElement('span');name.textContent=item.name;details.textContent=' · Quantity '+item.quantity+' · '+money(item.pricePence)+' each · '+money(item.lineTotalPence);row.append(name,details);list.append(row)}message.textContent='';message.className='';total.textContent='Total: '+money(data.totalPence);form.hidden=false}).catch(()=>{message.textContent='Your cart is empty, invalid, or has unavailable items. Return to your cart to update it.';message.className='empty';form.hidden=true})}catch{message.textContent='Your cart is unavailable. Return to the menu and try again.';message.className='empty';form.hidden=true}form.addEventListener('submit',()=>{try{const data=JSON.parse(sessionStorage.getItem('cart-items')||'[]');if(Array.isArray(data))cart.value=JSON.stringify(data.map(item=>({id:item.id,quantity:item.quantity})))}catch{cart.value='[]'}})})()</script></body></html>`;
+${field("instructions", "Additional instructions (optional)", fields, errors)}<input type="hidden" name="cart" id="cart" value="${esc(fields.cart)}"><div>${errors.cart ? `<p class="error" id="error-cart" role="alert">${esc(errors.cart)}</p>` : ""}</div><button type="submit">Submit order</button></form><p><a href="/cart">Return to cart</a></p></main><script>(()=>{const form=document.querySelector('form'), cart=document.getElementById('cart'), address=document.getElementById('delivery-fields'), message=document.getElementById('summary-message'), list=document.getElementById('summary-items'), total=document.getElementById('summary-total'), badge=document.getElementById('cartBadge'), link=document.getElementById('cartLink');const money=p=>'£'+(p/100).toFixed(2);function fulfil(){const selected=form.querySelector('input[name="fulfilment"]:checked');const delivery=selected&&selected.value==='delivery';address.hidden=!delivery;for(const input of address.querySelectorAll('input'))input.required=!!delivery}form.querySelectorAll('input[name="fulfilment"]').forEach(input=>input.addEventListener('change',fulfil));fulfil();try{const data=JSON.parse(sessionStorage.getItem('cart-items')||'[]');const lines=Array.isArray(data)?data.filter(item=>item&&typeof item.id==='string'&&/^[1-9][0-9]{0,18}$/.test(item.id)&&Number.isSafeInteger(item.quantity)&&item.quantity>0&&item.quantity<=${MAX_CART_QUANTITY}).slice(0,${MAX_CART_LINES}):[];const count=lines.reduce((sum,line)=>sum+line.quantity,0);badge.textContent=count>99?'99+':String(count);badge.hidden=count===0;link.setAttribute('aria-label','View cart, '+count+(count===1?' item':' items'));if(!lines.length){message.textContent='Your cart is empty or invalid. Return to the menu and add available items.';message.className='empty';return}cart.value=JSON.stringify(lines.map(item=>({id:item.id,quantity:item.quantity})));fetch('/api/cart/data',{method:'POST',headers:{'content-type':'application/json'},body:JSON.stringify({items:lines})}).then(async response=>{if(!response.ok)throw Error();return response.json()}).then(data=>{if(!Array.isArray(data.items)||data.items.length!==lines.length||!data.items.length)throw Error();for(const item of data.items){const row=document.createElement('li');const name=document.createElement('strong');const details=document.createElement('span');name.textContent=item.name;details.textContent=' · Quantity '+item.quantity+' · '+money(item.pricePence)+' each · '+money(item.lineTotalPence);row.append(name,details);list.append(row)}message.textContent='';message.className='';total.textContent='Total: '+money(data.totalPence);form.hidden=false}).catch(()=>{message.textContent='Your cart is empty, invalid, or has unavailable items. Return to your cart to update it.';message.className='empty';form.hidden=true})}catch{message.textContent='Your cart is unavailable. Return to your cart and try again.';message.className='empty';form.hidden=true}form.addEventListener('submit',()=>{try{const data=JSON.parse(sessionStorage.getItem('cart-items')||'[]');if(Array.isArray(data))cart.value=JSON.stringify(data.map(item=>({id:item.id,quantity:item.quantity})))}catch{cart.value='[]'}})})()</script></body></html>`;
 }
 function html(res: ServerResponse, status: number, body: string): void {
   res.writeHead(status, { "content-type": "text/html; charset=utf-8", "cache-control": "no-store", "x-content-type-options": "nosniff", "referrer-policy": "no-referrer" });
@@ -104,6 +108,12 @@ async function readBody(req: IncomingMessage): Promise<Buffer | undefined> {
     chunks.push(part);
   }
   return Buffer.concat(chunks);
+}
+async function orderingEnabled(database: CheckoutDatabase): Promise<boolean> {
+  try {
+    const rows = await database.transaction(connection => connection.query("SELECT ordering_enabled FROM ordering_status"));
+    return record(rows[0]).ordering_enabled === true;
+  } catch { return false; }
 }
 
 async function submit(database: CheckoutDatabase, req: IncomingMessage, res: ServerResponse): Promise<void> {
@@ -122,7 +132,7 @@ async function submit(database: CheckoutDatabase, req: IncomingMessage, res: Ser
     const orderNumber = `MV-${randomBytes(12).toString("hex").toUpperCase()}`;
     const id = await database.transaction(async (connection) => {
       const settingRows = await connection.query("SELECT ordering_enabled FROM settings WHERE id = true FOR UPDATE");
-      if (record(settingRows[0]).ordering_enabled !== true) throw new Error("ordering_disabled");
+      if (record(settingRows[0]).ordering_enabled !== true) throw new OrderingDisabled();
       const menuRows = await connection.query(
         "SELECT id, name, price_pence, is_available FROM menu_items WHERE id = ANY($1::bigint[]) ORDER BY id FOR UPDATE",
         [lines.map((line) => line.id)],
@@ -170,6 +180,7 @@ async function submit(database: CheckoutDatabase, req: IncomingMessage, res: Ser
     res.writeHead(303, { "location": `/order-confirmation?orderNumber=${encodeURIComponent(id)}`, "cache-control": "no-store", "x-content-type-options": "nosniff", "referrer-policy": "no-referrer" });
     res.end();
   } catch (error) {
+    if (error instanceof OrderingDisabled) { html(res, 503, renderUnavailable()); return; }
     if (error instanceof ItemConflict) {
       html(res, 409, render(fields, { cart: `These items are unavailable: ${error.items.join(", ")}. Please update your cart and try again.` }));
       return;
@@ -177,17 +188,17 @@ async function submit(database: CheckoutDatabase, req: IncomingMessage, res: Ser
     html(res, 503, render(fields, { cart: "We could not submit this order. Please check availability and try again." }));
   }
 }
-
 function confirmation(req: IncomingMessage, res: ServerResponse): void {
   let orderNumber = "";
   try { orderNumber = new URL(req.url ?? "/order-confirmation", "http://localhost").searchParams.get("orderNumber") ?? ""; } catch { /* Keep display-only value empty for malformed URLs. */ }
   const body = `<!doctype html><html lang="en"><head><meta charset="utf-8"><meta name="viewport" content="width=device-width,initial-scale=1"><title>Order confirmation</title>${pageStyleTag()}</head><body><main><header class="page-header">${customerHeader("cart")}</header><h1>Order confirmation</h1><p>Your order number is <strong>${esc(orderNumber)}</strong>.</p><p>Your order is pending acceptance and has not been paid for.</p><p><a href="/menu">Return to menu</a></p></main><script>try{sessionStorage.removeItem('cart-items')}catch{}</script></body></html>`;
   html(res, 200, body);
 }
-
 export function createCheckoutRoutes(database: CheckoutDatabase): Routes {
   const routes: Routes = new Map();
-  routes.set(routeKey("GET", "/checkout"), (_req, res) => html(res, 200, render(EMPTY_FIELDS, {})));
+  routes.set(routeKey("GET", "/checkout"), async (_req, res) => {
+    html(res, 200, await orderingEnabled(database) ? render(EMPTY_FIELDS, {}) : renderUnavailable());
+  });
   routes.set(routeKey("POST", "/checkout"), (req, res) => submit(database, req, res));
   routes.set(routeKey("GET", "/order-confirmation"), (req, res) => confirmation(req, res));
   return routes;
