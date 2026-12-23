@@ -131,3 +131,15 @@ test("status transition set and order number validation match the defined workfl
   assert.deepEqual(orderManagementValidation.statuses, ["Pending Acceptance", "Confirmed", "Preparing", "Ready", "Completed", "Declined"]);
   assert.deepEqual(orderStatusTransitions.Ready, ["Completed"]);
 });
+
+test("order numbers wrap and detail items table has a scroll container", async () => {
+  const { db } = databaseHarness();
+  const result = await serve(db, async (port) => ({
+    detail: await request(port, "/admin/orders/detail?orderNumber=MV-ABC123"),
+    list: await request(port, "/admin/orders"),
+  }));
+  assert.equal(result.detail.status, 200);
+  assert.match(result.detail.body, /h1,\.group li\{[^}]*overflow-wrap:anywhere/);
+  assert.match(result.detail.body, /class="table-scroll"><table>/);
+  assert.match(result.list.body, /h1,\.group li\{[^}]*overflow-wrap:anywhere/);
+});

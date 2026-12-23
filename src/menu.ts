@@ -29,6 +29,7 @@ const PAGE = `<!doctype html>
       </form>
     </section>
     <div id="management" hidden>
+      <a href="/admin/orders">Orders</a>
       <button id="signout" type="button">Sign out</button>
       <section>
         <h2>Categories</h2>
