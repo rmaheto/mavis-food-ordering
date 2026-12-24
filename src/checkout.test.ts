@@ -14,6 +14,10 @@ class FakeCheckoutDatabase implements CheckoutDatabase {
   ];
   transactions = 0;
   failOn?: string;
+  async queryRows(sql: string): Promise<unknown[]> {
+    if (sql.startsWith("SELECT ordering_enabled FROM ordering_status")) return [{ ordering_enabled: this.enabled }];
+    throw new Error("Unexpected query");
+  }
   async transaction<T>(callback: (connection: CheckoutConnection) => Promise<T> | T): Promise<T> {
     this.transactions++;
     return callback({ query: async (sql, values = []) => {
@@ -213,5 +217,33 @@ test("item conflicts name unavailable or missing items and keep entered checkout
     assert.match(missingBody, /7/);
     assert.match(missingBody, /value="Keep This Name"/);
     assert.equal(db.calls.some(call => call.sql.startsWith("INSERT INTO orders")), false);
+  } finally { await shutdown(server); }
+});
+
+test("checkout shows the unavailable message without a form while ordering is off", async () => {
+  const db = new FakeCheckoutDatabase();
+  db.enabled = false;
+  const { server, base } = await start(db);
+  try {
+    const response = await fetch(`${base}/checkout`);
+    const body = await response.text();
+    assert.equal(response.status, 200);
+    assert.match(body, /We are not currently accepting orders\./);
+    assert.doesNotMatch(body, /<form\b|name="name"/i);
+  } finally { await shutdown(server); }
+});
+
+test("submission while ordering is off shows the unavailable message and inserts no order", async () => {
+  const db = new FakeCheckoutDatabase();
+  db.enabled = false;
+  const { server, base } = await start(db);
+  try {
+    const response = await submit(base, values());
+    const body = await response.text();
+    assert.equal(response.status, 503);
+    assert.match(body, /We are not currently accepting orders\./);
+    assert.doesNotMatch(body, /<form\b/);
+    assert.equal(db.calls.some(call => call.sql.startsWith("INSERT INTO orders")), false);
+    assert.equal(db.calls.some(call => call.sql.startsWith("INSERT INTO order_lines")), false);
   } finally { await shutdown(server); }
 });

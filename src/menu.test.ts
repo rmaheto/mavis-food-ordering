@@ -12,6 +12,7 @@ import { createMenuRoutes, poundsToPence } from "./menu.ts";
 import type { MenuDatabase } from "./menu.ts";
 import { createApp, shutdown } from "./http.ts";
 import type { Routes } from "./http.ts";
+import { createAdminAuth } from "./admin-auth.ts";
 
 interface Category { id: number; name: string; sort_order: number }
 interface Item { id: number; category_id: number | null; name: string; description: string | null; ingredients: string | null; price_pence: number; is_available: boolean; thumbnail_ref?: string | null }
@@ -20,11 +21,21 @@ class FakeMenuDatabase implements MenuDatabase {
   readonly categories: Category[] = [];
   readonly items: Item[] = [];
   readonly statements: { sql: string; values: readonly unknown[] }[] = [];
+  orderingEnabled = true;
+  statusReadable = true;
   #nextCategory = 1;
   #nextItem = 1;
 
   async queryRows(sql: string, values: readonly unknown[] = []): Promise<unknown[]> {
     this.statements.push({ sql, values });
+    if (sql.startsWith("SELECT ordering_enabled FROM ordering_status")) {
+      if (!this.statusReadable) throw new Error("Status unavailable");
+      return [{ ordering_enabled: this.orderingEnabled }];
+    }
+    if (sql.startsWith("UPDATE settings SET ordering_enabled")) {
+      this.orderingEnabled = Boolean(values[0]);
+      return [{ ordering_enabled: this.orderingEnabled }];
+    }
     if (sql.startsWith("SELECT id, name, sort_order FROM categories")) return [...this.categories].sort((a, b) => a.sort_order - b.sort_order || a.id - b.id);
     if (sql.startsWith("SELECT m.id, m.category_id")) return this.items.map((item) => ({ ...item, category_name: this.categories.find((category) => category.id === item.category_id)?.name }));
     if (sql.startsWith("SELECT id FROM categories WHERE id")) return this.categories.filter((category) => category.id === Number(values[0])).map(({ id }) => ({ id }));
@@ -264,7 +275,7 @@ test("public GET /menu is unauthenticated HTML, escapes text, and omits private 
     assert.doesNotMatch(html, /<script>Tea/);
     assert.doesNotMatch(html, /SECRET_DESCRIPTION|SECRET_INGREDIENTS/);
     assert.match(html, /£3\.25 · Available/);
-    assert.equal(db.statements.length, 2);
+    assert.equal(db.statements.length, 3);
   } finally { await shutdown(server); }
 });
 
@@ -446,4 +457,50 @@ test("Orders link is inside the signed-in management area", async () => {
     const html = await (await fetch(`${base}/admin`)).text();
     assert.match(html, /<div id="management" hidden>\s*<a href="\/admin\/orders">Orders<\/a>\s*<button id="signout"/);
   } finally { await shutdown(server); }
+});
+
+test("ordering admin routes refuse requests without an administrator session", async () => {
+  const db = new FakeMenuDatabase();
+  const auth = createAdminAuth(db);
+  const server = createApp(createMenuRoutes(db), auth.authorize);
+  await new Promise<void>(resolve => server.listen(0, "127.0.0.1", resolve));
+  const base = `http://127.0.0.1:${(server.address() as AddressInfo).port}`;
+  try {
+    assert.equal((await fetch(`${base}/admin/api/ordering`)).status, 401);
+    assert.equal((await post(base, "/admin/api/ordering", { enabled: true })).status, 401);
+  } finally { await shutdown(server); }
+});
+
+test("ordering admin API reads the status view and accepts only one boolean enabled field", async () => {
+  const db = new FakeMenuDatabase();
+  const { server, base } = await start(db);
+  try {
+    const status = await fetch(`${base}/admin/api/ordering`);
+    assert.deepEqual(await status.json(), { enabled: true });
+    for (const value of [{}, { enabled: "true" }, { enabled: true, extra: false }]) {
+      assert.equal((await post(base, "/admin/api/ordering", value)).status, 400);
+    }
+    const changed = await post(base, "/admin/api/ordering", { enabled: false });
+    assert.equal(changed.status, 200);
+    assert.deepEqual(await changed.json(), { enabled: false });
+    assert.equal(db.orderingEnabled, false);
+    assert.ok(db.statements.some(({ sql }) => sql === "SELECT ordering_enabled FROM ordering_status"));
+    assert.ok(db.statements.some(({ sql, values }) => sql.startsWith("UPDATE settings SET ordering_enabled = $1 WHERE id = true") && values[0] === false));
+  } finally { await shutdown(server); }
+});
+
+test("public menu remains viewable with an unavailable banner and no add controls when ordering is off", async () => {
+  for (const unreadable of [false, true]) {
+    const db = new FakeMenuDatabase();
+    db.orderingEnabled = false;
+    db.statusReadable = !unreadable;
+    db.items.push({ id: 1, category_id: null, name: "Visible soup", description: null, ingredients: null, price_pence: 325, is_available: true });
+    const { server, base } = await start(db);
+    try {
+      const html = await (await fetch(`${base}/menu`)).text();
+      assert.match(html, /Visible soup/);
+      assert.match(html, /We are not currently accepting orders\./);
+      assert.doesNotMatch(html, /<form class="add"|Add to cart|href="\/cart"/);
+    } finally { await shutdown(server); }
+  }
 });
