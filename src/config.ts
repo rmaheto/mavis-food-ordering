@@ -3,12 +3,14 @@
 
 import { X509Certificate } from "node:crypto";
 import { readFileSync } from "node:fs";
+import { parseStoreProfile, type StoreProfile } from "./store-profile.ts";
 
 export interface Config {
   readonly port: number;
   readonly region: string;
   readonly imageBaseUrl?: string;
   readonly imageBucket?: string;
+  readonly storeProfile: StoreProfile;
   readonly db: {
     readonly host: string;
     readonly port: number;
@@ -115,5 +117,11 @@ export function loadConfig(env: NodeJS.ProcessEnv): Config {
   const port = rawPort === undefined ? DEFAULT_PORT : parsePort("PORT", rawPort);
   const imageBaseUrl = optionalImageBaseUrl(env);
   const imageBucket = optionalImageBucket(env);
-  return { port, region, ...(imageBaseUrl === undefined ? {} : { imageBaseUrl }), ...(imageBucket === undefined ? {} : { imageBucket }), db: { host, port: dbPort, name, secretArn, caFile, ca } };
+  let storeProfile: StoreProfile;
+  try {
+    storeProfile = parseStoreProfile(env["STORE_PROFILE_JSON"]);
+  } catch {
+    throw new ConfigError("STORE_PROFILE_JSON", "malformed");
+  }
+  return { port, region, ...(imageBaseUrl === undefined ? {} : { imageBaseUrl }), ...(imageBucket === undefined ? {} : { imageBucket }), storeProfile, db: { host, port: dbPort, name, secretArn, caFile, ca } };
 }
