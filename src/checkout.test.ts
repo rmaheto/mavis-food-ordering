@@ -10,6 +10,7 @@ class FakeCheckoutDatabase implements CheckoutDatabase {
   calls: SqlCall[] = [];
   readCalls: SqlCall[] = [];
   enabled = true;
+  orderingStatusResult: "row" | "missing" | "invalid" | "throws" = "row";
   items: { id: number; name: string; price_pence: number; is_available: boolean }[] = [
     { id: 1, name: "Soup", price_pence: 325, is_available: true },
   ];
@@ -23,7 +24,11 @@ class FakeCheckoutDatabase implements CheckoutDatabase {
   async queryRows(sql: string, values: readonly unknown[] = []): Promise<unknown[]> {
     this.readCalls.push({ sql, values });
     if (this.failReadOn && sql.includes(this.failReadOn)) throw new Error("database failure");
-    if (sql.startsWith("SELECT ordering_enabled FROM ordering_status")) return [{ ordering_enabled: this.enabled }];
+    if (sql.startsWith("SELECT ordering_enabled FROM ordering_status")) {
+      if (this.orderingStatusResult === "throws") throw new Error("status unavailable");
+      if (this.orderingStatusResult === "missing") return [];
+      return [{ ordering_enabled: this.orderingStatusResult === "invalid" ? "true" : this.enabled }];
+    }
     if (sql.startsWith("SELECT id, order_number, status")) {
       return this.order?.order_number === values[0] ? [this.order] : [];
     }
@@ -35,7 +40,11 @@ class FakeCheckoutDatabase implements CheckoutDatabase {
     return callback({ query: async (sql, values = []) => {
       this.calls.push({ sql, values });
       if (this.failOn && sql.includes(this.failOn)) throw new Error("database failure");
-      if (sql.startsWith("SELECT ordering_enabled")) return [{ ordering_enabled: this.enabled }];
+      if (sql.startsWith("SELECT ordering_enabled")) {
+        if (this.orderingStatusResult === "throws") throw new Error("status unavailable");
+        if (this.orderingStatusResult === "missing") return [];
+        return [{ ordering_enabled: this.orderingStatusResult === "invalid" ? "true" : this.enabled }];
+      }
       if (sql.startsWith("SELECT id, name, price_pence")) {
         const ids = values[0] as string[];
         return this.items.filter((item) => ids.includes(String(item.id)));
@@ -322,4 +331,30 @@ test("submission while ordering is off shows the unavailable message and inserts
     assert.equal(db.calls.some(call => call.sql.startsWith("INSERT INTO orders")), false);
     assert.equal(db.calls.some(call => call.sql.startsWith("INSERT INTO order_lines")), false);
   } finally { await shutdown(server); }
+});
+
+test("unreadable or invalid ordering status fails checkout closed", async () => {
+  for (const result of ["throws", "missing", "invalid"] as const) {
+    const db = new FakeCheckoutDatabase();
+    db.orderingStatusResult = result;
+    const { server, base } = await start(db);
+    try {
+      const page = await (await fetch(`${base}/checkout`)).text();
+      assert.match(page, /We are not currently accepting orders\./);
+      assert.doesNotMatch(page, /<form\b|name="name"/i);
+      const response = await submit(base, values());
+      const body = await response.text();
+      if (result === "throws") {
+        assert.doesNotMatch(body, /received and is pending acceptance/i);
+        assert.equal(db.calls.some(call => call.sql.startsWith("INSERT INTO orders")), false);
+        assert.equal(db.calls.some(call => call.sql.startsWith("INSERT INTO order_lines")), false);
+      } else {
+        assert.equal(response.status, 503);
+        assert.match(body, /We are not currently accepting orders\./);
+        assert.doesNotMatch(body, /<form\b/);
+        assert.equal(db.calls.some(call => call.sql.startsWith("INSERT INTO orders")), false);
+        assert.equal(db.calls.some(call => call.sql.startsWith("INSERT INTO order_lines")), false);
+      }
+    } finally { await shutdown(server); }
+  }
 });

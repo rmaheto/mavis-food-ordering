@@ -500,7 +500,43 @@ test("public menu remains viewable with an unavailable banner and no add control
       const html = await (await fetch(`${base}/menu`)).text();
       assert.match(html, /Visible soup/);
       assert.match(html, /We are not currently accepting orders\./);
-      assert.doesNotMatch(html, /<form class="add"|Add to cart|href="\/cart"/);
+      assert.doesNotMatch(html, /<form class="add"|Add to cart/);
     } finally { await shutdown(server); }
   }
+});
+
+test("paused menu preserves item availability and customer navigation", async () => {
+  const db = new FakeMenuDatabase();
+  db.orderingEnabled = false;
+  db.items.push(
+    { id: 1, category_id: null, name: "Available soup", description: null, ingredients: null, price_pence: 325, is_available: true },
+    { id: 2, category_id: null, name: "Sold out stew", description: null, ingredients: null, price_pence: 400, is_available: false },
+  );
+  const { server, base } = await start(db);
+  try {
+    const html = await (await fetch(`${base}/menu`)).text();
+    assert.match(html, /We are not currently accepting orders\./);
+    assert.match(html, /<li class="">[\s\S]*Available soup[\s\S]*£3\.25 · Available/);
+    assert.match(html, /<li class="unavailable">[\s\S]*Sold out stew[\s\S]*£4\.00 · Unavailable/);
+    assert.match(html, /href="\/order-status"/);
+    assert.doesNotMatch(html, /<form class="add"|Add to cart/);
+  } finally { await shutdown(server); }
+});
+
+test("active menu retains ordering controls and hides customer navigation when nothing is orderable", async () => {
+  const db = new FakeMenuDatabase();
+  db.items.push(
+    { id: 1, category_id: null, name: "Available soup", description: null, ingredients: null, price_pence: 325, is_available: true },
+    { id: 2, category_id: null, name: "Sold out stew", description: null, ingredients: null, price_pence: 400, is_available: false },
+  );
+  const { server, base } = await start(db);
+  try {
+    const html = await (await fetch(`${base}/menu`)).text();
+    assert.match(html, /class="add" data-id="1"/);
+    assert.match(html, /href="\/order-status"/);
+    assert.doesNotMatch(html, /We are not currently accepting orders\./);
+    db.items[0]!.is_available = false;
+    const unavailable = await (await fetch(`${base}/menu`)).text();
+    assert.doesNotMatch(unavailable, /href="\/order-status"/);
+  } finally { await shutdown(server); }
 });
