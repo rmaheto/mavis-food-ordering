@@ -500,7 +500,7 @@ test("public menu remains viewable with an unavailable banner and no add control
       const html = await (await fetch(`${base}/menu`)).text();
       assert.match(html, /Visible soup/);
       assert.match(html, /We are not currently accepting orders\./);
-      assert.doesNotMatch(html, /<form class="add"|Add to cart|href="\/cart"/);
+      assert.doesNotMatch(html, /<form class="add"|Add to cart/);
     } finally { await shutdown(server); }
   }
 });

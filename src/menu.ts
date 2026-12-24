@@ -446,7 +446,7 @@ async function publicMenu(database: MenuDatabase, base: string | undefined, res:
     return `<li class="${available ? '' : 'unavailable'}">${photo}<h3>${name}</h3><p>${Number.isSafeInteger(price) && price >= 0 ? '£' + (price / 100).toFixed(2) : 'Price unavailable'} · ${available ? 'Available' : 'Unavailable'}</p>${acceptsOrders && available && id ? `<form class="add" data-id="${id}"><label>Quantity <input name="quantity" type="number" min="1" max="99" value="1" required aria-label="Quantity for ${name}"></label><button type="submit">Add to cart</button></form>` : ''}</li>`;
   }).join('')}</ul>` : '<p class="empty">There are no items in this category yet.</p>'}</section>`).join('');
   const canAdd = acceptsOrders && items.some(item => item.is_available === true && validId(item.id));
-  const showCustomerHeader = canAdd || !acceptsOrders;
+  const showCustomerHeader = canAdd || (!acceptsOrders && items.some(item => validId(item.id)));
   const page = `<!doctype html>
 <html lang="en">
 <head>

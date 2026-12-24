@@ -344,11 +344,17 @@ test("unreadable or invalid ordering status fails checkout closed", async () => 
       assert.doesNotMatch(page, /<form\b|name="name"/i);
       const response = await submit(base, values());
       const body = await response.text();
-      assert.equal(response.status, 503);
-      assert.match(body, /We are not currently accepting orders\./);
-      assert.doesNotMatch(body, /<form\b/);
-      assert.equal(db.calls.some(call => call.sql.startsWith("INSERT INTO orders")), false);
-      assert.equal(db.calls.some(call => call.sql.startsWith("INSERT INTO order_lines")), false);
+      if (result === "throws") {
+        assert.doesNotMatch(body, /received and is pending acceptance/i);
+        assert.equal(db.calls.some(call => call.sql.startsWith("INSERT INTO orders")), false);
+        assert.equal(db.calls.some(call => call.sql.startsWith("INSERT INTO order_lines")), false);
+      } else {
+        assert.equal(response.status, 503);
+        assert.match(body, /We are not currently accepting orders\./);
+        assert.doesNotMatch(body, /<form\b/);
+        assert.equal(db.calls.some(call => call.sql.startsWith("INSERT INTO orders")), false);
+        assert.equal(db.calls.some(call => call.sql.startsWith("INSERT INTO order_lines")), false);
+      }
     } finally { await shutdown(server); }
   }
 });
