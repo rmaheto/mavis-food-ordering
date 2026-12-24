@@ -8,14 +8,26 @@ import { checkoutValidation, createCheckoutRoutes } from "./checkout.ts";
 type SqlCall = { sql: string; values: readonly unknown[] };
 class FakeCheckoutDatabase implements CheckoutDatabase {
   calls: SqlCall[] = [];
+  readCalls: SqlCall[] = [];
   enabled = true;
   items: { id: number; name: string; price_pence: number; is_available: boolean }[] = [
     { id: 1, name: "Soup", price_pence: 325, is_available: true },
   ];
+  order: { id: string; order_number: string; status: string; fulfilment_method: string; total_pence: number } | null = {
+    id: "42", order_number: "MV-SAVED-ORDER", status: "Pending Acceptance", fulfilment_method: "collection", total_pence: 650,
+  };
+  orderLines: { item_name: string; quantity: number }[] = [{ item_name: "Soup", quantity: 2 }];
   transactions = 0;
   failOn?: string;
-  async queryRows(sql: string): Promise<unknown[]> {
+  failReadOn?: string;
+  async queryRows(sql: string, values: readonly unknown[] = []): Promise<unknown[]> {
+    this.readCalls.push({ sql, values });
+    if (this.failReadOn && sql.includes(this.failReadOn)) throw new Error("database failure");
     if (sql.startsWith("SELECT ordering_enabled FROM ordering_status")) return [{ ordering_enabled: this.enabled }];
+    if (sql.startsWith("SELECT id, order_number, status")) {
+      return this.order?.order_number === values[0] ? [this.order] : [];
+    }
+    if (sql.startsWith("SELECT item_name, quantity FROM order_lines")) return this.orderLines;
     throw new Error("Unexpected query");
   }
   async transaction<T>(callback: (connection: CheckoutConnection) => Promise<T> | T): Promise<T> {
@@ -28,7 +40,10 @@ class FakeCheckoutDatabase implements CheckoutDatabase {
         const ids = values[0] as string[];
         return this.items.filter((item) => ids.includes(String(item.id)));
       }
-      if (sql.startsWith("INSERT INTO orders")) return [{ id: "42" }];
+      if (sql.startsWith("INSERT INTO orders")) {
+        if (this.order) this.order.order_number = values[0] as string;
+        return [{ id: "42" }];
+      }
       if (sql.startsWith("INSERT INTO order_lines")) return [];
       throw new Error("Unexpected SQL");
     } });
@@ -158,7 +173,7 @@ test("order-line failure is surfaced as an unsuccessful submission, never confir
   } finally { await shutdown(server); }
 });
 
-test("successful checkout redirects to display-only confirmation and refresh never creates another order", async () => {
+test("successful checkout loads the persisted confirmation and refresh never creates another order", async () => {
   const db = new FakeCheckoutDatabase(), { server, base } = await start(db);
   try {
     const response = await submit(base, values());
@@ -169,24 +184,85 @@ test("successful checkout redirects to display-only confirmation and refresh nev
     const body = await confirmation.text();
     assert.equal(confirmation.status, 200);
     assert.match(body, /Order confirmation/);
-    assert.match(body, /pending acceptance/i);
-    assert.match(body, /not been paid/i);
+    assert.match(body, /Your order number is <strong>MV-[A-F0-9]{24}<\/strong>/);
+    assert.match(body, /Soup/);
+    assert.match(body, /Quantity 2/);
+    assert.match(body, /£6\.50/);
+    assert.match(body, /Fulfilment method: Collection/);
+    assert.match(body, /Mavis has received your order\. It is pending acceptance\./);
+    assert.match(body, /Payment has not been taken/);
     assert.match(body, /href="\/menu"/);
     assert.match(body, /removeItem\('cart-items'\)/);
-    assert.doesNotMatch(body, /customer_phone|delivery_address|order_lines/);
+    assert.doesNotMatch(body, /customer_phone|delivery_address|customer@example\.test|A Customer/);
     const refreshed = await fetch(new URL(location as string, base));
     assert.equal(refreshed.status, 200);
     assert.equal(db.transactions, 1);
     assert.equal(db.calls.filter(call => call.sql.startsWith("INSERT INTO orders")).length, 1);
+    assert.match(db.readCalls.find(call => call.sql.includes("FROM orders"))?.sql ?? "", /WHERE order_number = \$1/);
+    assert.match(db.readCalls.find(call => call.sql.includes("FROM order_lines"))?.sql ?? "", /ORDER BY id/);
   } finally { await shutdown(server); }
 });
 
-test("confirmation safely escapes the redirect order number and checkout summarizes server cart data", async () => {
+test("confirmation escapes persisted order and item values and shows saved fulfilment and prices", async () => {
+  const db = new FakeCheckoutDatabase();
+  db.order = { id: "42", order_number: "<img src=x onerror=alert(1)>", status: "Pending Acceptance", fulfilment_method: "delivery", total_pence: 1234 };
+  db.orderLines = [{ item_name: "Fish & <chips>", quantity: 1 }];
+  const { server, base } = await start(db);
+  try {
+    const response = await fetch(`${base}/order-confirmation?orderNumber=${encodeURIComponent(db.order.order_number)}`);
+    const body = await response.text();
+    assert.equal(response.status, 200);
+    assert.match(body, /&lt;img src=x onerror=alert\(1\)&gt;/);
+    assert.match(body, /Fish &amp; &lt;chips&gt;/);
+    assert.doesNotMatch(body, /<img src=x|Fish & <chips>/);
+    assert.match(body, /£12\.34/);
+    assert.match(body, /Fulfilment method: Delivery/);
+    assert.match(body, /Mavis has received your order/);
+    assert.doesNotMatch(body, /customer_phone|delivery_address|onerror=alert\(1\)\)>/);
+  } finally { await shutdown(server); }
+});
+
+test("progressed confirmation status is shown instead of pending acceptance", async () => {
+  const db = new FakeCheckoutDatabase(); db.order!.status = "Preparing";
+  const { server, base } = await start(db);
+  try {
+    const body = await (await fetch(`${base}/order-confirmation?orderNumber=MV-SAVED-ORDER`)).text();
+    assert.match(body, /Your order has been received\. Its current status is Preparing\./);
+    assert.doesNotMatch(body, /pending acceptance/i);
+    assert.match(body, /Payment has not been taken/);
+  } finally { await shutdown(server); }
+});
+
+test("missing confirmation order gives not-found feedback without claiming receipt", async () => {
   const { server, base } = await start(new FakeCheckoutDatabase());
   try {
-    const confirmation = await (await fetch(`${base}/order-confirmation?orderNumber=%3Cscript%3E`)).text();
-    assert.match(confirmation, /&lt;script&gt;/);
-    assert.doesNotMatch(confirmation, /<script>$/);
+    for (const url of [`${base}/order-confirmation?orderNumber=UNKNOWN`, `${base}/order-confirmation`]) {
+      const response = await fetch(url), body = await response.text();
+      assert.equal(response.status, 404);
+      assert.match(body, /Order not found/);
+      assert.match(body, /could not find that order/i);
+      assert.doesNotMatch(body, /pending acceptance|has been received/i);
+    }
+  } finally { await shutdown(server); }
+});
+
+test("confirmation database errors give generic service feedback without claiming receipt", async () => {
+  for (const failure of ["FROM orders", "FROM order_lines"]) {
+    const db = new FakeCheckoutDatabase(); db.failReadOn = failure;
+    const { server, base } = await start(db);
+    try {
+      const response = await fetch(`${base}/order-confirmation?orderNumber=MV-SAVED-ORDER`), body = await response.text();
+      assert.equal(response.status, 503);
+      assert.match(body, /Order unavailable/);
+      assert.match(body, /could not load this order right now/i);
+      assert.doesNotMatch(body, /pending acceptance|has been received/i);
+    } finally { await shutdown(server); }
+  }
+});
+
+test("checkout summarizes server cart data and displays clear unavailable messages", async () => {
+  const { server, base } = await start(new FakeCheckoutDatabase());
+  try {
     const checkout = await (await fetch(`${base}/checkout`)).text();
     assert.match(checkout, /id="checkout-summary"/);
     assert.match(checkout, /summary-items/);
