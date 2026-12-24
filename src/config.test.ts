@@ -56,6 +56,7 @@ test("accepts valid configuration", () => {
   assert.equal(config.db.caFile, validCa);
   assert.equal(config.db.ca, `${rootCertificates[0] as string}\n`);
   assert.equal(config.region, "eu-west-1");
+  assert.equal(config.storeProfile.configured, false);
 });
 
 test("PORT defaults to 8080", () => {
@@ -150,3 +151,60 @@ test("IMAGE_BUCKET rejects malformed names without echoing the value", () => {
     failure({ ...valid, IMAGE_BUCKET: value }, "IMAGE_BUCKET", value);
   }
 });
+
+const validStoreProfile = {
+  business: { name: "Mavis Bakery", phone: "+1 (555) 123-4567", email: "hello@example.test" },
+  collection: { offered: true, address: { lines: ["1 High Street"], townCity: "Exampleton", postcode: "AB1 2CD" }, instructions: null },
+  delivery: { offered: false, areaDescription: null },
+  openingHours: { timezone: "Europe/London", weekly: [], closures: [] },
+};
+const profileJson = (value: unknown): string => JSON.stringify(value);
+const invalidProfile = (change: (value: any) => void): string => {
+  const value = JSON.parse(profileJson(validStoreProfile)) as any;
+  change(value);
+  return profileJson(value);
+};
+
+test("loadConfig integrates a configured store profile", () => {
+  const config = loadConfig({ ...valid, STORE_PROFILE_JSON: profileJson(validStoreProfile) });
+  assert.deepEqual(config.storeProfile, { configured: true, ...validStoreProfile });
+  assert.equal(Object.isFrozen(config.storeProfile), true);
+});
+
+test("invalid store profiles fail with only the sanitized variable error", () => {
+  const invalidValues = [
+    "", "not-json", "[]", "null",
+    invalidProfile((v) => { delete v.delivery; }),
+    invalidProfile((v) => { delete v.business.email; }),
+    invalidProfile((v) => { v.unexpected = "MARKER"; }),
+    invalidProfile((v) => { v.business.unexpected = true; }),
+    invalidProfile((v) => { v.collection.unexpected = true; }),
+    invalidProfile((v) => { v.collection.address.unexpected = true; }),
+    invalidProfile((v) => { v.delivery.fee = "MARKER"; }),
+    invalidProfile((v) => { v.openingHours.unexpected = true; }),
+    invalidProfile((v) => { v.business.name = "<MARKER>"; }),
+    invalidProfile((v) => { v.business.name = "bad\u0001value"; }),
+    invalidProfile((v) => { v.business.phone = "123"; }),
+    invalidProfile((v) => { v.business.email = "bad-email"; }),
+    invalidProfile((v) => { v.collection.address = null; }),
+    invalidProfile((v) => { v.collection.address.lines = ["1", "2", "3", "4"]; }),
+    invalidProfile((v) => { v.collection.address.postcode = "!"; }),
+    invalidProfile((v) => { v.openingHours.timezone = "Not/A_Zone"; }),
+    invalidProfile((v) => { v.openingHours.weekly = [{ day: "tuesday", periods: [{ opens: "09:00", closes: "10:00" }] }, { day: "tuesday", periods: [{ opens: "09:00", closes: "10:00" }] }]; }),
+    invalidProfile((v) => { v.openingHours.weekly = [{ day: "tuesday", periods: [{ opens: "09:00", closes: "10:00" }] }, { day: "monday", periods: [{ opens: "09:00", closes: "10:00" }] }]; }),
+    invalidProfile((v) => { v.openingHours.weekly = [{ day: "monday", periods: [{ opens: "24:00", closes: "25:00" }] }]; }),
+    invalidProfile((v) => { v.openingHours.weekly = [{ day: "monday", periods: [{ opens: "10:00", closes: "10:00" }] }]; }),
+    invalidProfile((v) => { v.openingHours.weekly = [{ day: "monday", periods: [{ opens: "09:00", closes: "12:00" }, { opens: "11:00", closes: "13:00" }] }]; }),
+    invalidProfile((v) => { v.openingHours.weekly = [{ day: "monday", periods: Array.from({ length: 4 }, () => ({ opens: "09:00", closes: "10:00" })) }]; }),
+    invalidProfile((v) => { v.openingHours.closures = [{ date: "2026-02-30", note: null }]; }),
+    invalidProfile((v) => { v.openingHours.closures = [{ date: "2026-12-25", note: null }, { date: "2026-12-25", note: null }]; }),
+    invalidProfile((v) => { v.openingHours.closures = [{ date: "2026-12-26", note: null }, { date: "2026-12-25", note: null }]; }),
+    invalidProfile((v) => { v.openingHours.closures = Array.from({ length: 61 }, (_, i) => ({ date: `2027-${String(Math.floor(i / 28) + 1).padStart(2, "0")}-${String((i % 28) + 1).padStart(2, "0")}`, note: null })); }),
+    '{"__proto__":{},"business":{},"collection":{},"delivery":{},"openingHours":{}}',
+  ];
+  for (const input of invalidValues) {
+    const error = failure({ ...valid, STORE_PROFILE_JSON: input }, "STORE_PROFILE_JSON", "MARKER");
+    assert.equal(error.message, "Invalid configuration: STORE_PROFILE_JSON is malformed");
+  }
+});
+
